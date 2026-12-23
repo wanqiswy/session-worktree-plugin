@@ -1,0 +1,6 @@
+.DS_Store
+Thumbs.db
+*.log
+node_modules/
+plugins/session-worktree/data/state.json
+plugins/session-worktree/debug.log

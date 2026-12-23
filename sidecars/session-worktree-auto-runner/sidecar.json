@@ -1,0 +1,38 @@
+{
+  "builtin": "schedule",
+  "args": [
+    "CRON_TZ=Asia/Shanghai 0 0,12 * * 1-5",
+    "agentapi",
+    "new-conversation",
+    "--",
+    "执行 session-worktree 双源定时巡检（本地/线上需求表格 + DevCollab）与自动开发任务：\n1. 调用 session-worktree_worktree 的 get_dashboard_state 读取当前配置与任务队列。如果 config.mode2Enabled 为 false，直接结束本次巡检并汇报已跳过。\n2. 仓库路径映射（仅限以下三个主仓库，自动忽略未在 config.repoMap 映射或命中 config.excludedSheetPattern 的非目标工作表；优先读取 config.repoMap / config.devcollabProjectRepoMap 或以下映射）：\n   - ERP（erp_web / erp 工作表）：{{ERP_REPO}}\n   - WMS（wms-web / wms_web / wms 工作表）：{{WMS_REPO}}\n   - PDA（wms-pda / wms_pda / pda 工作表）：{{PDA_REPO}}\n3. 先高速读取全部需求表格（合并去重 config.sheetUrls 与 config.sheetUrl，按条目类型智能分流），拿到 readyTasks 与 uncoloredIndex（全量未标色行分支字典）：\n   - **本地 Excel 表格（优先，本地路径以 `.xlsx` 结尾且非 http(s)://）**：\n     * **严禁打开浏览器**，直接执行 `node \"{{PARSE_SCRIPT_PATH}}\" \"<本地xlsx路径>\" --trigger=<config.triggerFlag> --keep`；\n     * 脚本默认保留本地原文件，**绝对禁止对用户本地维护的表格传入 `--delete` 或执行删除**；若文件不存在或被 Excel 独占锁住，清晰汇报错误并跳过。\n   - **线上企微表格（仅当配置了 `https://doc.weixin.qq.com/sheet/...` 链接时）**：\n     * 委派浏览器子代理打开并点击右上角 `≡ -> 导出 -> 本地Excel表格 (.xlsx)`，随后执行 `parse-sheet-xlsx.mjs <临时xlsx路径> --trigger=<config.triggerFlag> --delete`（仅对浏览器临时导出的文件传 `--delete` 清理）。\n   - **飞书多维表格（`feishu.cn/base/...`）**：直接使用 `feishu` MCP 读取。\n   - **已上线过滤规则**：凡是行内标了背景颜色的行一律视为已上线，自动跳过不入队。\n4. 再同步 DevCollab 活跃工作（当 config.devcollabEnabled !== false 且已配置 devcollab MCP 时；若接口超时、未配置或报错则记录并继续执行表格派发，不阻塞巡检）：\n   - 调用 devcollab 的 list_my_work(queue=\"active\", limit=50)，过滤跳过 state=\"retest\" 的待复测缺陷；逐条调用 get_task+get_requirement 或 get_defect 读取详情。\n   - **精准复用原需求分支**：结合步骤 3 的 uncoloredIndex（全量未标色表格行）与目标仓库近期分支/commit 标题（`git for-each-ref --sort=-committerdate --count=25`），按「文档链接 → 需求/缺陷内容语义 → 本地近期分支 commit」匹配已有分支：\n     * 命中已有原需求分支（含当前未上线需求引发的缺陷）：直接绑定该原 branchName（绝不新建野分支），isHistoricalBug=false；若同时命中表格 readyTasks，合并为同一条记录（source=\"merged\"，补上 devcollabId / requirementId / devcollabCode）。\n     * 若缺陷属于**历史问题**（确认不是当前未上线需求分支导致的）：按 `config.branchPrefix + \"V\" + 禅道可视化ID`（无禅道 ID 时回退 `config.branchPrefix + DevCollab编号`）设建议分支名，并标记 isHistoricalBug=true、sheetSynced=false（后续派发建分支时自动无损回写到本地表格）。\n     * 若无法确认归属分支：保持 branchName 为空待用户在审阅台编辑确认。\n   - 调用 upsert_tasks 将 DevCollab 条目入队（默认状态 pending，不自动派发；若队列中对应 devcollabId 已在 running/review/done 则保留原状态不重复重置）。\n5. 表格自动开发准入与去重入队（严守缺后端文档不自动开发、标色已上线不开发）：\n   - 仅当表格行「未标色（未上线）」且「是否需要自动化开发 = config.triggerFlag（默认“是”）」且「后端联调md文档(apiDocUrl)」非空时，才自动派发；\n   - 同 branchName 多行先合并 title / docUrl / apiDocUrl / zentaoUrl / remark 再 upsert_tasks；\n   - **新补齐/变更后端联调文档强制重派规则**：即使某 branchName 已在队列中且曾为 review / done（或本地/远端已存在该分支），只要此前记录缺少 apiDocUrl、或本次表格中的 apiDocUrl 发生了新增/变更，就必须重置为 pending 并拉起新的独立后台开发对话框继续处理（复用已有分支挂载 Worktree，不新建分支）；\n   - 仅当某 branchName 状态为 running，或状态为 review / done 且其 apiDocUrl 与表格一致未变化时跳过。\n6. 仅对步骤 5 中符合自动派发条件的表格 pending 任务逐条调用 dispatch_task（DevCollab 独立项保留 pending 等待用户在审阅台确认分支/联调文档后手动派发）：达到并发上限时保留排队自动接力；若 dispatch_task 返回 prompt_only 兜底模式，必须立即通过 ConversationService/CreateConversation 拉起新的独立后台开发对话框并调用 update_task_status 回写 status=\"running\"、conversationId 及初始 progressText/progressPercent。后台会话开发完本地 git commit（严禁 git push）后更新为 review，若任务关联了 devcollabId 则调用 devcollab 的 log_operation 回写实现摘要与改动文件（严禁自动改线上任务/缺陷状态）。\n7. 汇总本次双源巡检结果（分别列出：表格已派发、等待后端联调文档、已标色跳过、以及 DevCollab 同步入队与原分支匹配/历史 Bug 识别情况），提醒用户前往审阅台查看。"
+  ],
+  "restart_policy": "always",
+  "display_name": "AI 需求自动巡检 (工作日 00:00 / 12:00)",
+  "description": "工作日 00:00 / 12:00（Asia/Shanghai）双源自动巡检本地/线上需求表格与 DevCollab 待办：表格达标项自动创建独立 Worktree 开发并执行浏览器测试，DevCollab 待办自动匹配复用原需求分支或识别历史 Bug 入队审阅台。",
+  "agent_permissions": {
+    "workspace_uris": [],
+    "access_grants": [
+      "mcp(session-worktree_worktree/get_dashboard_state)",
+      "mcp(session-worktree_worktree/upsert_tasks)",
+      "mcp(session-worktree_worktree/dispatch_task)",
+      "mcp(session-worktree_worktree/update_task_status)",
+      "mcp(session-worktree_worktree/remove_worktree)",
+      "mcp(session-worktree_worktree/append_sheet_row)",
+      "mcp(devcollab/list_my_work)",
+      "mcp(devcollab/get_task)",
+      "mcp(devcollab/get_requirement)",
+      "mcp(devcollab/get_requirement_version)",
+      "mcp(devcollab/get_defect)",
+      "mcp(devcollab/list_tasks)",
+      "mcp(devcollab/log_operation)",
+      "mcp(feishu/docx_v1_document_rawContent)",
+      "mcp(feishu/wiki_v2_space_getNode)",
+      "mcp(feishu/bitable_v1_appTableRecord_search)",
+      "command(git)",
+      "command(npx eslint)",
+      "command(node)",
+      "execute_url(doc.weixin.qq.com)"
+    ]
+  }
+}

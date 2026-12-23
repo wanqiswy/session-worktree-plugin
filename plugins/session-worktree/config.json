@@ -1,0 +1,26 @@
+{
+  "baseBranch": "master",
+  "fallbackBranches": ["main"],
+  "remote": "origin",
+  "fetchBeforeCreate": true,
+  "fetchTimeoutMs": 8000,
+  "worktreeRootDir": "../{repo}-worktrees",
+  "tempBranchPrefix": "session/tmp-",
+  "branchPrefix": "dev-yourname-",
+  "mode1Enabled": false,
+  "mode2Enabled": true,
+  "sheetUrl": "",
+  "sheetUrls": [],
+  "triggerFlag": "是",
+  "scheduleCron": "0 0,12 * * 1-5",
+  "maxConcurrency": 2,
+  "defaultRepoPath": "",
+  "devcollabEnabled": true,
+  "autoWriteBackSheet": true,
+  "devcollabProjectRepoMap": {},
+  "repoMap": {
+    "ERP": "",
+    "WMS": "",
+    "PDA": ""
+  }
+}

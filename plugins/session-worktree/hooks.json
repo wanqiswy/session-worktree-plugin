@@ -1,0 +1,12 @@
+{
+  "session-worktree-init": {
+    "enabled": false,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./scripts/session-start.mjs",
+        "timeout": 20
+      }
+    ]
+  }
+}

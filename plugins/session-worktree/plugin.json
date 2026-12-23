@@ -1,0 +1,12 @@
+{
+  "name": "session-worktree",
+  "displayName": "AI 需求自动巡检台",
+  "description": "双源巡检本地/线上需求表格与 DevCollab 待办，复用原需求分支或无损回写历史 Bug 分支，独立 Worktree 自动开发并本地 commit 进入审阅台。",
+  "version": "2.2.0",
+  "suggestedPrompts": [
+    "打开 AI 需求自动巡检台",
+    "同步 DevCollab 活跃工作到审阅台",
+    "立即执行一次双源巡检并同步待执行任务",
+    "查看当前待审阅的自动化开发分支"
+  ]
+}
