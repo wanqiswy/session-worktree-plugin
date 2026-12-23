@@ -117,7 +117,7 @@ async function main() {
   let existingConfig = {};
   if (hasExistingConfig) {
     try {
-      existingConfig = JSON.parse(fs.readFileSync(destConfigPath, 'utf8'));
+      existingConfig = JSON.parse(fs.readFileSync(destConfigPath, 'utf8').replace(/^\uFEFF/, ''));
     } catch {
       existingConfig = {};
     }
