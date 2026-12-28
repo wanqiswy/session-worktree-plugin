@@ -35,8 +35,8 @@ description: 管理「AI 需求自动巡检台」插件的可视化审阅台、�
    - ③ 兜底核对目标仓库近期 `git for-each-ref` 分支与最新 commit 标题。
 4. **分场景定分支**：
    - **命中原需求分支**（无论是研发任务还是当前需求引发的缺陷）：直接绑定该已有 `branchName`，`isHistoricalBug: false`；同一分支关联多个缺陷时分别传入 `devcollabId/devcollabCode`，`upsert_tasks` 自动无损合并进 `devcollabItems[]` 绝不覆盖旧缺陷。
-   - **历史 Bug**（确认非当前未上线需求分支引发的缺陷）：按 `config.branchPrefix + "V" + 禅道可视化ID`（无禅道 ID 时回退 `config.branchPrefix + DevCollab编号`）设建议分支名，并标记 `isHistoricalBug: true`、`sheetSynced: false`。
-   - **无法确定的新任务**：留空 `branchName` 或记建议名入队为 `pending`，由用户在审阅台点「编辑」确认。
+   - **未命中已有分支的新研发任务**（如 `P1009-59-T3`）：自动去掉末尾 `-T<数字>` 取需求编号，按 `config.branchPrefix + 需求编号` 自动生成分支名（如 `dev-yourname-P1009-59`），标记 `sheetSynced: false`；派发或点击「仅建分支」时自动无损回写本地 Excel 表格（可随时点卡片「回写表格」补写）。
+   - **历史 Bug**（确认非当前未上线需求分支引发的缺陷）：按 `config.branchPrefix + "V" + 禅道可视化ID`（无禅道 ID 时回退 `config.branchPrefix + DevCollab编号`）设分支名，并标记 `isHistoricalBug: true`、`sheetSynced: false`。
 5. 调用 `upsert_tasks` 写入队列：**DevCollab 独立项默认保持 `pending` 不自动派发**，由用户在审阅台确认分支/补填后端联调文档后手动派发。
 
 ### 步骤 C：表格达标项自动派发 & 历史 Bug 无损回写表格

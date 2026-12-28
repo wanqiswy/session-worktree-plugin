@@ -109,7 +109,7 @@ async function main() {
   }
 
   console.log('============================================================');
-  console.log('  AI 需求自动巡检台 (session-worktree v2.3.0) 一键安装/升级向导');
+  console.log('  AI 需求自动巡检台 (session-worktree v2.3.1) 一键安装/升级向导');
   console.log('============================================================');
   console.log(`目标 Antigravity 配置目录: ${configRoot}\n`);
 

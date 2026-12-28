@@ -126,8 +126,8 @@ function buildPatrolPrompt(config = loadConfig()) {
     `   - 调用 devcollab 的 list_my_work(queue="active", limit=50)，跳过 state="retest" 的待复测缺陷；逐条调用 get_task+get_requirement 或 get_defect 读取详情；`,
     `   - **精准复用原需求分支**：结合 uncoloredIndex 与目标仓库近期分支/commit（\`git for-each-ref --sort=-committerdate --count=25\`），按「文档链接 → 标题/描述语义 → 本地分支 commit」匹配已有分支：`,
     `     * 命中原需求分支：直接绑定原 branchName（绝不新建野分支），isHistoricalBug=false；同一分支关联多个缺陷时直接传各自的 devcollabId/devcollabCode，upsert_tasks 会自动无损合并进 devcollabItems[] 不会覆盖；`,
-    `     * 历史 Bug（非当前未上线需求分支引发）：按 \`config.branchPrefix + "V" + 禅道ID\`（无禅道ID回退 \`config.branchPrefix + DevCollab编号\`）设建议分支名，标记 isHistoricalBug=true、sheetSynced=false；`,
-    `     * 无法确定归属分支：保持 branchName 为空待用户在审阅台编辑确认；`,
+    `     * 未命中已有分支的新研发任务（如 P1009-59-T3）：直接去掉末尾任务后缀 \`-T<数字>\` 取需求编号，按 \`config.branchPrefix + 需求编号\` 自动设分支名（例如 \`P1009-59-T3\` → \`${config.branchPrefix || 'dev-'}P1009-59\`），标记 sheetSynced=false，派发/建分支时自动无损回写本地 Excel；`,
+    `     * 历史 Bug（非当前未上线需求分支引发）：优先按关联需求号或 \`config.branchPrefix + "V" + 禅道ID\`（无禅道ID回退 \`config.branchPrefix + DevCollab编号\`）设分支名，标记 isHistoricalBug=true、sheetSynced=false；`,
     `   - 调用 upsert_tasks 入队（DevCollab 独立项默认 pending 不自动派发；已在 running/review/done 则保留原状态）。`,
     `5. 表格自动开发准入与去重入队：`,
     `   - 仅对「未标色（未上线）」+「是否需要自动化开发 = ${triggerFlag}」+「后端联调md文档(apiDocUrl)非空 或 是否纯前端(frontendOnly)=是」的达标项自动派发；`,
@@ -2186,8 +2186,22 @@ async function createOrRenameBranch(args) {
   const displayPath = normalizeDisplayPath(wtPath);
   const envInit = await prepareWorktreeEnv(repoRoot, wtPath, { maxWaitMs: 2500 });
 
+  let sheetWriteBackNote = '';
   if (args.taskId) {
     bindTaskWorktree(args.taskId, { branchName, worktreePath: displayPath, repoPath: repoRoot });
+    if (config.autoWriteBackSheet !== false) {
+      try {
+        const stNow = loadState();
+        const taskObj = stNow.tasks.find((t) => t.id === args.taskId);
+        if (taskObj && !taskObj.sheetSynced && (taskObj.devcollabId || taskObj.isHistoricalBug)) {
+          const wb = appendSheetRowTool({ id: taskObj.id, repoPath: repoRoot });
+          if (wb.ok && wb.appended) sheetWriteBackNote = ` ${wb.message}`;
+          else if (wb.locked) sheetWriteBackNote = ` （提示：${wb.message}）`;
+        }
+      } catch {
+        // 回写失败不阻断建分支
+      }
+    }
   }
 
   return {
@@ -2202,11 +2216,11 @@ async function createOrRenameBranch(args) {
     envCloningInBackground: Boolean(envInit.cloningInBackground),
     nodeModulesMode: envInit.nodeModulesMode || '',
     envWarnings: envInit.warnings,
-    message: branchExists
+    message: (branchExists
       ? `已基于已有本地分支 ${branchName}${remoteSyncNote} 挂载独立 Worktree${envInit.cloningInBackground ? '（正在后台硬链克隆依赖）' : '并配好运行环境'}：${displayPath}`
       : remoteBranchExists
         ? `已检出远端已有分支 ${remoteBranchRef} 并挂载独立 Worktree${envInit.cloningInBackground ? '（正在后台硬链克隆依赖）' : '并配好运行环境'}：${displayPath}`
-        : `已基于 ${baseRef}${fetchedFromRemote ? '（已同步最新）' : ''} 创建分支 ${branchName} 及 Worktree${envInit.cloningInBackground ? '（正在后台硬链克隆依赖）' : '并配好运行环境'}：${displayPath}`,
+        : `已基于 ${baseRef}${fetchedFromRemote ? '（已同步最新）' : ''} 创建分支 ${branchName} 及 Worktree${envInit.cloningInBackground ? '（正在后台硬链克隆依赖）' : '并配好运行环境'}：${displayPath}`) + sheetWriteBackNote,
   };
 }
 
@@ -2739,18 +2753,64 @@ function mergeDevcollabItem(items, incoming) {
   return list;
 }
 
+function extractRequirementCode(code) {
+  const cleaned = String(code || '').trim();
+  if (!cleaned) return '';
+  // 研发任务编号如 P1009-59-T3 / P1021-4-T4 -> 去掉末尾 -T<数字> 得到需求号 P1009-59 / P1021-4
+  return cleaned.replace(/-T\d+$/i, '');
+}
+
+function extractZentaoId(zentaoUrl) {
+  const s = String(zentaoUrl || '').trim();
+  if (!s) return '';
+  const m = s.match(/(?:bug|task|story)-view-(\d+)/i) || s.match(/\bV?(\d{4,7})\b/i);
+  return m ? m[1] : '';
+}
+
+function deriveDevcollabBranchName(raw, config = loadConfig()) {
+  const prefix = String(config.branchPrefix || 'dev-').trim();
+  const reqCode = extractRequirementCode(raw?.requirementCode || '');
+  const dcCode = String(raw?.devcollabCode || '').trim();
+  const kind = String(raw?.devcollabKind || '').trim().toLowerCase();
+
+  // 1. 优先使用关联需求编号（如 P1009-59）
+  if (reqCode) {
+    return `${prefix}${reqCode}`;
+  }
+
+  // 2. 研发任务或带 -T<数字> 后缀的编号（如 P1009-59-T3 -> <prefix>P1009-59）
+  if (dcCode && (kind === 'task' || /-T\d+$/i.test(dcCode))) {
+    const baseCode = extractRequirementCode(dcCode);
+    if (baseCode) return `${prefix}${baseCode}`;
+  }
+
+  // 3. 历史 Bug 若有禅道 ID 则用 <prefix>V<禅道ID>，否则回退 <prefix><DevCollab编号>
+  if (raw?.isHistoricalBug) {
+    const zId = extractZentaoId(raw?.zentaoUrl);
+    if (zId) return `${prefix}V${zId}`;
+  }
+  if (dcCode) {
+    return `${prefix}${dcCode}`;
+  }
+  return '';
+}
+
 function upsertTasks(args) {
   return withStateLock(() => {
+    const cfg = loadConfig();
     const state = loadState();
     const items = Array.isArray(args.tasks) ? args.tasks : [];
     let added = 0;
     let updated = 0;
 
     for (const raw of items) {
-      const branchName = String(raw.branchName || '').trim();
+      let branchName = String(raw.branchName || '').trim();
       const title = String(raw.title || '').trim();
       const devcollabId = String(raw.devcollabId || '').trim();
       const devcollabCode = String(raw.devcollabCode || '').trim();
+      if (!branchName && !raw.overwriteEmpty && (devcollabId || devcollabCode || raw.requirementCode)) {
+        branchName = deriveDevcollabBranchName(raw, cfg);
+      }
       if (!branchName && !title && !devcollabId) continue;
 
       const existing = state.tasks.find(
@@ -3253,7 +3313,13 @@ async function dispatchTask(args) {
   const repoRoot = resolveRepoRoot(args.repoPath || task.repoPath);
   if (!repoRoot) throw new Error('未找到有效的 Git 仓库路径');
   if (!String(task.branchName || '').trim()) {
-    throw new Error('该任务尚未确定目标分支名，请先在审阅台点击「编辑」填写分支名后再派发。');
+    const derived = deriveDevcollabBranchName(task, cfg);
+    if (derived) {
+      task.branchName = derived;
+      bindTaskWorktree(task.id, { branchName: derived });
+    } else {
+      throw new Error('该任务尚未确定目标分支名，请先在审阅台点击「编辑」填写分支名后再派发。');
+    }
   }
 
   let wtPath = task.worktreePath;
@@ -3271,9 +3337,10 @@ async function dispatchTask(args) {
     await prepareWorktreeEnv(repoRoot, wtPath, { maxWaitMs: 15000 });
   }
 
-  // 历史 Bug 新建分支时，自动无损回写到本地 Excel 表格（去重、锁文件安全跳过不阻断开发）
+  // DevCollab 新任务或历史 Bug 建分支时，自动无损回写到本地 Excel 表格（去重、锁文件安全跳过不阻断开发）
   let sheetWriteBackNote = '';
-  if (task.isHistoricalBug && !task.sheetSynced && cfg.autoWriteBackSheet !== false) {
+  const latestTask = loadState().tasks.find((t) => t.id === task.id) || task;
+  if ((latestTask.devcollabId || latestTask.isHistoricalBug) && !latestTask.sheetSynced && cfg.autoWriteBackSheet !== false) {
     try {
       const wb = appendSheetRowTool({ id: task.id, repoPath: repoRoot });
       if (wb.ok && wb.appended) {

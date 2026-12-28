@@ -1,6 +1,10 @@
-# AI 需求自动巡检台（Antigravity 自动化插件安装包 v2.3.0）
+# AI 需求自动巡检台（Antigravity 自动化插件安装包 v2.3.1）
 
-本安装包整合了 **「AI 需求自动巡检台」主插件（`session-worktree` v2.3.0）** 与 **定时巡检任务（`session-worktree-auto-runner` Sidecar）**，零第三方 npm 依赖，支持在线一行命令更新或离线解压无损覆盖升级。
+本安装包整合了 **「AI 需求自动巡检台」主插件（`session-worktree` v2.3.1）** 与 **定时巡检任务（`session-worktree-auto-runner` Sidecar）**，零第三方 npm 依赖，支持在线一行命令更新或离线解压无损覆盖升级。
+
+## v2.3.1 更新说明（在 v2.3.0 基础上新增）
+- **DevCollab 任务编号自动推导分支名**：同步 DevCollab 待办（如 `P1009-59-T3`、`P1009-61-T3`）未命中表格已有分支时，自动去掉末尾 `-T<数字>` 按 `<branchPrefix><需求编号>` 生成分支名（如 `dev-yourname-P1009-59`），无需手工逐条点编辑填分支。
+- **DevCollab 新任务建分支自动无损回写本地表格**：不再局限于历史 Bug，所有未入表的 DevCollab 新研发任务在一键派发或「仅建分支」时都会自动无损追加一行到本地 Excel 对应工作表末尾（也可随时点卡片「回写表格」补写）。
 
 ## v2.3.0 更新说明
 
