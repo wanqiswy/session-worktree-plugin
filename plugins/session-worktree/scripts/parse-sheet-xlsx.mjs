@@ -311,6 +311,7 @@ function normalizeHeaderKey(headerText) {
   if (!h) return '';
   if (h.includes('分支名称') || h.includes('分支名') || h === 'branch' || h === 'branchname') return 'branchName';
   if (h.includes('是否需要自动化开发') || h.includes('自动化开发')) return 'aiFlag';
+  if (h.includes('是否纯前端') || h.includes('纯前端') || h === 'frontendonly') return 'frontendOnly';
   if (h.includes('后端联调') || h.includes('联调文档') || h.includes('接口文档') || h === 'apidocurl') return 'apiDocUrl';
   if (h.includes('需求文档') || h === 'docurl') return 'docUrl';
   if (h.includes('禅道') || h === 'zentaourl') return 'zentaoUrl';
@@ -331,7 +332,8 @@ function parseSheetRows(sheetXml, sharedStrings, xfFillMap, hyperlinks) {
     const rowStyleIdx = rowAttrs.s !== undefined ? Number(rowAttrs.s) : -1;
     const rowStyleFill = rowStyleIdx >= 0 ? xfFillMap[rowStyleIdx] : null;
     const cellsByCol = new Map();
-    let rowColored = Boolean(rowStyleFill && rowStyleFill.colored);
+    const rowLevelColored = Boolean(rowStyleFill && rowStyleFill.colored);
+    let rowColored = rowLevelColored;
     let rowFillColor = rowColored ? rowStyleFill.fillColor : '';
 
     const cellRe = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g;
@@ -384,6 +386,7 @@ function parseSheetRows(sheetXml, sharedStrings, xfFillMap, hyperlinks) {
 
     rows.push({
       rowIndex,
+      rowLevelColored,
       colored: rowColored,
       fillColor: rowFillColor,
       cells: cellsByCol,
@@ -457,8 +460,16 @@ function analyzeWorkbook(xlsxPath, triggerFlag) {
 
         const isTriggered = aiFlag === triggerFlag || aiFlag.includes(triggerFlag);
 
-        // 约定：只要行内（如 A/C 列或整行）标了背景颜色，视为已上线，直接跳过
-        if (row.colored) {
+        // 约定：行级标色，或核心列（分支名称/需求说明/上线时间）标了背景颜色，视为已上线并跳过；
+        // 备注列等非核心列局部高亮不再误判整行已上线。
+        const onlineTimeCell = getCell('onlineTime');
+        const coreColoredCell = [branchCell, titleCell, onlineTimeCell].find((c) => c && c.colored);
+        const isRowOnlineColored = Boolean(row.rowLevelColored || coreColoredCell);
+        const effectiveFillColor = row.rowLevelColored
+          ? row.fillColor
+          : (coreColoredCell ? coreColoredCell.fillColor : '');
+
+        if (isRowOnlineColored) {
           skippedColoredRows++;
           if (isTriggered) {
             skippedColoredTriggeredTasks.push({
@@ -468,7 +479,7 @@ function analyzeWorkbook(xlsxPath, triggerFlag) {
               branchName,
               title,
               aiFlag,
-              fillColor: row.fillColor,
+              fillColor: effectiveFillColor,
               reason: '行已标色（视为已上线），自动跳过',
             });
           }
@@ -481,11 +492,17 @@ function analyzeWorkbook(xlsxPath, triggerFlag) {
         const apiDocCell = getCell('apiDocUrl');
         const zentaoCell = getCell('zentaoUrl');
         const remarkCell = getCell('remark');
+        const frontendOnlyCell = getCell('frontendOnly');
 
         const docUrl = (docCell && (docCell.url || extractUrlFromText(docCell.text) || docCell.text)) || '';
         const apiDocUrl = (apiDocCell && (apiDocCell.url || extractUrlFromText(apiDocCell.text) || apiDocCell.text)) || '';
         const zentaoUrl = (zentaoCell && (zentaoCell.url || extractUrlFromText(zentaoCell.text) || zentaoCell.text)) || '';
         const remark = (remarkCell && remarkCell.text) || '';
+        const frontendOnlyText = (frontendOnlyCell && frontendOnlyCell.text) || '';
+        const frontendOnly =
+          Boolean(frontendOnlyText) &&
+          !/^(否|不是|非纯前端|false|0|n|no)$/i.test(frontendOnlyText) &&
+          (/(^|[^非不])(是|纯前端)/i.test(frontendOnlyText) || /^(true|1|y|yes)$/i.test(frontendOnlyText));
 
         const task = {
           sheetName: sheet.name,
@@ -498,12 +515,13 @@ function analyzeWorkbook(xlsxPath, triggerFlag) {
           zentaoUrl,
           remark,
           aiFlag,
+          frontendOnly,
         };
 
         uncoloredIndex.push(task);
         if (!isTriggered) continue;
 
-        if (apiDocUrl) {
+        if (apiDocUrl || frontendOnly) {
           readyTasks.push(task);
         } else {
           waitingApiDocTasks.push(task);

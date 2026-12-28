@@ -44,13 +44,21 @@ const DEFAULT_CONFIG = {
   mode2Enabled: true,
   sheetUrl: '',
   sheetUrls: [],
-  triggerFlag: '待执行',
-  scheduleCron: '0 0,12 * * *',
+  triggerFlag: '是',
+  scheduleCron: '0 0,12 * * 1-5',
   maxConcurrency: 2,
   defaultRepoPath: '',
   devcollabEnabled: true,
   autoWriteBackSheet: true,
+  devcollabAutoStatus: 'start_only',
+  runningTimeoutMinutes: 90,
+  excludedSheetPattern: '',
   devcollabProjectRepoMap: {},
+  repoMap: {
+    ERP: '',
+    WMS: '',
+    PDA: '',
+  },
 };
 
 function ensureDir(dir) {
@@ -64,10 +72,70 @@ function ensureDir(dir) {
 function loadConfig() {
   try {
     const raw = fs.readFileSync(CONFIG_PATH, 'utf8');
-    return { ...DEFAULT_CONFIG, ...JSON.parse(raw) };
+    const parsed = JSON.parse(raw);
+    return {
+      ...DEFAULT_CONFIG,
+      ...parsed,
+      repoMap: { ...DEFAULT_CONFIG.repoMap, ...(parsed.repoMap || {}) },
+      devcollabProjectRepoMap: { ...(parsed.devcollabProjectRepoMap || {}) },
+    };
   } catch {
-    return { ...DEFAULT_CONFIG };
+    return { ...DEFAULT_CONFIG, repoMap: { ...DEFAULT_CONFIG.repoMap }, devcollabProjectRepoMap: {} };
   }
+}
+
+function toFileUri(p) {
+  const norm = normalizeDisplayPath(p);
+  if (!norm || /^https?:\/\//i.test(norm)) return '';
+  try {
+    const resolved = path.resolve(norm).replace(/\\/g, '/');
+    return resolved.startsWith('/') ? `file://${resolved}` : `file:///${resolved}`;
+  } catch {
+    return '';
+  }
+}
+
+function buildPatrolPrompt(config = loadConfig()) {
+  const parseScript = normalizeDisplayPath(path.join(PLUGIN_ROOT, 'scripts', 'parse-sheet-xlsx.mjs'));
+  const repoMap = config.repoMap || {};
+  const erpRepo = normalizeDisplayPath(repoMap.ERP || config.defaultRepoPath || '') || '未配置（请在设置中填写）';
+  const wmsRepo = normalizeDisplayPath(repoMap.WMS || config.devcollabProjectRepoMap?.WMS || '') || '未配置（请在设置中填写）';
+  const pdaRepo = normalizeDisplayPath(repoMap.PDA || config.devcollabProjectRepoMap?.PDA || '') || '未配置（请在设置中填写）';
+  const triggerFlag = config.triggerFlag || '是';
+  const autoStatus = config.devcollabAutoStatus || 'start_only';
+  const statusHint =
+    autoStatus === 'auto_retest'
+      ? '后台会话开发完本地 commit 后，自动按 /hjerp-devcollab-fix 规范推送分支、走 npm run mr 合入 test（遇冲突建临时分支智能解冲突）、触发 Jenkins 构建并回传 log_operation + update_defect_state(submit_retest)。'
+      : autoStatus === 'start_only'
+        ? '后台会话开始修缺陷时自动调 update_defect_state(action="start")；开发完仅本地 git commit（严禁 git push）后更新为 review，调用 log_operation 回写实现摘要与改动文件，待用户在审阅台一键发布 test 并提交复测。'
+        : '后台会话开发完仅本地 git commit（严禁 git push）后更新为 review，若关联 devcollabId 则调用 log_operation 回写实现摘要（严禁自动改线上状态）。';
+
+  return [
+    `执行 session-worktree 双源巡检（本地/线上需求表格 + DevCollab）与自动开发任务：`,
+    `1. 调用 session-worktree_worktree 的 get_dashboard_state 读取当前配置与任务队列（定时触发时若 config.mode2Enabled 为 false 则直接跳过）。`,
+    `2. 仓库路径映射（优先读取 config.repoMap / config.devcollabProjectRepoMap）：`,
+    `   - ERP（erp_web / erp 工作表）：${erpRepo}`,
+    `   - WMS（wms-web / wms_web / wms 工作表）：${wmsRepo}`,
+    `   - PDA（wms-pda / wms_pda / pda 工作表）：${pdaRepo}`,
+    `3. 先高速读取全部需求表格（合并去重 config.sheetUrls 与 config.sheetUrl，按条目类型智能分流），拿到 readyTasks 与 uncoloredIndex（全量未标色行分支字典）：`,
+    `   - **本地 Excel 表格（优先，本地 .xlsx 路径）**：严禁打开浏览器，直接执行 \`node "${parseScript}" "<本地xlsx路径>" --trigger=${triggerFlag} --keep\`；绝对禁止对本地表格传 \`--delete\`；`,
+    `   - **线上企微表格（doc.weixin.qq.com/sheet/...）**：委派浏览器导出临时 .xlsx 后执行 \`parse-sheet-xlsx.mjs <临时xlsx路径> --trigger=${triggerFlag} --delete\`；`,
+    `   - **飞书多维表格**：直接通过 feishu MCP 读取；`,
+    `   - **已上线过滤规则**：行级标色或核心列（分支名称/需求说明/上线时间）标背景色的行视为已上线，自动跳过不入队。`,
+    `4. 同步 DevCollab 活跃工作（当 config.devcollabEnabled !== false 且已配置 devcollab MCP 时；异常则记录但不阻塞表格派发）：`,
+    `   - 调用 devcollab 的 list_my_work(queue="active", limit=50)，跳过 state="retest" 的待复测缺陷；逐条调用 get_task+get_requirement 或 get_defect 读取详情；`,
+    `   - **精准复用原需求分支**：结合 uncoloredIndex 与目标仓库近期分支/commit（\`git for-each-ref --sort=-committerdate --count=25\`），按「文档链接 → 标题/描述语义 → 本地分支 commit」匹配已有分支：`,
+    `     * 命中原需求分支：直接绑定原 branchName（绝不新建野分支），isHistoricalBug=false；同一分支关联多个缺陷时直接传各自的 devcollabId/devcollabCode，upsert_tasks 会自动无损合并进 devcollabItems[] 不会覆盖；`,
+    `     * 历史 Bug（非当前未上线需求分支引发）：按 \`config.branchPrefix + "V" + 禅道ID\`（无禅道ID回退 \`config.branchPrefix + DevCollab编号\`）设建议分支名，标记 isHistoricalBug=true、sheetSynced=false；`,
+    `     * 无法确定归属分支：保持 branchName 为空待用户在审阅台编辑确认；`,
+    `   - 调用 upsert_tasks 入队（DevCollab 独立项默认 pending 不自动派发；已在 running/review/done 则保留原状态）。`,
+    `5. 表格自动开发准入与去重入队：`,
+    `   - 仅对「未标色（未上线）」+「是否需要自动化开发 = ${triggerFlag}」+「后端联调md文档(apiDocUrl)非空 或 是否纯前端(frontendOnly)=是」的达标项自动派发；`,
+    `   - 新补齐或变更 apiDocUrl 时强制重置为 pending 并复用已有分支重派；`,
+    `   - 状态为 running、或 review/done 且 apiDocUrl 未变化时跳过。`,
+    `6. 仅对步骤 5 的表格达标 pending 任务逐条调用 dispatch_task（DevCollab 独立项保留 pending 等待用户确认后手动派发）：达到并发上限则排队自动接力；若返回 prompt_only，则通过 ConversationService/CreateConversation 拉起独立后台对话并调用 update_task_status 回写 status="running"、conversationId 与初始进度。${statusHint}`,
+    `7. 汇总本次双源巡检结果（表格已派发、等待联调文档、已标色跳过、DevCollab 同步与分支匹配/历史 Bug 情况），提醒用户前往审阅台查看。`,
+  ].join('\n');
 }
 
 function formatCronSummary(cron) {
@@ -96,15 +164,29 @@ function formatCronSummary(cron) {
   return days.length > 0 ? `${days.join('、')} ${times}` : times;
 }
 
+function collectWorkspaceUris(config) {
+  const dirs = [
+    config.defaultRepoPath,
+    ...Object.values(config.repoMap || {}),
+    ...Object.values(config.devcollabProjectRepoMap || {}),
+  ]
+    .map((p) => normalizeDisplayPath(p))
+    .filter((p) => p && fs.existsSync(p));
+  return Array.from(new Set(dirs.map((d) => toFileUri(d)).filter(Boolean)));
+}
+
 function syncSidecarSchedule(config) {
   try {
     if (!fs.existsSync(SIDECAR_PATH)) return { synced: false, reason: 'not_found' };
     const raw = fs.readFileSync(SIDECAR_PATH, 'utf8');
     const sidecar = JSON.parse(raw);
-    const cron = String(config.scheduleCron || '5 0,12 * * *').trim();
+    const cron = String(config.scheduleCron || '0 0,12 * * 1-5').trim();
     const summary = formatCronSummary(cron);
     if (Array.isArray(sidecar.args) && sidecar.args.length > 0) {
       sidecar.args[0] = `CRON_TZ=Asia/Shanghai ${cron}`;
+      if (sidecar.args.length >= 5) {
+        sidecar.args[4] = buildPatrolPrompt(config);
+      }
     }
     sidecar.display_name = `AI 需求自动巡检 (${summary})`;
     if (typeof sidecar.description === 'string') {
@@ -113,8 +195,47 @@ function syncSidecarSchedule(config) {
         sidecar.description = `${summary}（Asia/Shanghai）${sidecar.description.slice(idx)}`;
       }
     }
+    sidecar.agent_permissions = sidecar.agent_permissions || {};
+    const uris = collectWorkspaceUris(config);
+    if (uris.length > 0) {
+      sidecar.agent_permissions.workspace_uris = uris;
+    }
+    const baseGrants = Array.isArray(sidecar.agent_permissions.access_grants)
+      ? sidecar.agent_permissions.access_grants
+      : [];
+    const requiredGrants = [
+      'mcp(session-worktree_worktree/get_dashboard_state)',
+      'mcp(session-worktree_worktree/upsert_tasks)',
+      'mcp(session-worktree_worktree/dispatch_task)',
+      'mcp(session-worktree_worktree/update_task_status)',
+      'mcp(session-worktree_worktree/start_worktree_dev)',
+      'mcp(session-worktree_worktree/stop_worktree_dev)',
+      'mcp(session-worktree_worktree/remove_worktree)',
+      'mcp(session-worktree_worktree/append_sheet_row)',
+      'mcp(devcollab/list_my_work)',
+      'mcp(devcollab/get_task)',
+      'mcp(devcollab/get_requirement)',
+      'mcp(devcollab/get_requirement_version)',
+      'mcp(devcollab/list_defects)',
+      'mcp(devcollab/get_defect)',
+      'mcp(devcollab/list_tasks)',
+      'mcp(devcollab/log_operation)',
+      'mcp(devcollab/update_defect_state)',
+      'mcp(devcollab/remark_defect)',
+      'mcp(feishu/docx_v1_document_rawContent)',
+      'mcp(feishu/wiki_v2_space_getNode)',
+      'mcp(feishu/bitable_v1_appTableRecord_search)',
+      'command(git)',
+      'command(npx eslint)',
+      'command(node)',
+      'command(npm)',
+      'command(python3)',
+      'command(python)',
+      'execute_url(doc.weixin.qq.com)',
+    ];
+    sidecar.agent_permissions.access_grants = Array.from(new Set([...baseGrants, ...requiredGrants]));
     fs.writeFileSync(SIDECAR_PATH, `${JSON.stringify(sidecar, null, 2)}\n`, 'utf8');
-    return { synced: true, summary };
+    return { synced: true, summary, workspaceCount: uris.length };
   } catch (err) {
     return { synced: false, reason: err.message };
   }
@@ -122,44 +243,192 @@ function syncSidecarSchedule(config) {
 
 function saveConfig(patch) {
   const current = loadConfig();
-  const next = { ...current };
+  const next = {
+    ...current,
+    repoMap: { ...(current.repoMap || {}) },
+    devcollabProjectRepoMap: { ...(current.devcollabProjectRepoMap || {}) },
+  };
   for (const key of Object.keys(DEFAULT_CONFIG)) {
     if (patch && Object.prototype.hasOwnProperty.call(patch, key)) {
-      next[key] = patch[key];
+      if (key === 'repoMap' && patch.repoMap && typeof patch.repoMap === 'object') {
+        next.repoMap = { ...next.repoMap, ...patch.repoMap };
+      } else if (key === 'devcollabProjectRepoMap' && patch.devcollabProjectRepoMap && typeof patch.devcollabProjectRepoMap === 'object') {
+        next.devcollabProjectRepoMap = { ...patch.devcollabProjectRepoMap };
+      } else {
+        next[key] = patch[key];
+      }
     }
   }
-  if (
+  if (patch && Array.isArray(patch.sheetUrls)) {
+    const cleaned = Array.from(new Set(patch.sheetUrls.map((s) => String(s || '').trim()).filter(Boolean)));
+    next.sheetUrls = cleaned;
+    next.sheetUrl = cleaned[0] || '';
+  } else if (
     patch &&
     Object.prototype.hasOwnProperty.call(patch, 'sheetUrl') &&
     !Object.prototype.hasOwnProperty.call(patch, 'sheetUrls')
   ) {
     const trimmed = String(next.sheetUrl || '').trim();
-    next.sheetUrls = trimmed ? [trimmed] : [];
+    const prevList = Array.isArray(current.sheetUrls) ? current.sheetUrls.map((s) => String(s || '').trim()).filter(Boolean) : [];
+    if (prevList.length <= 1) {
+      next.sheetUrls = trimmed ? [trimmed] : [];
+    } else if (trimmed) {
+      next.sheetUrls = Array.from(new Set([trimmed, ...prevList.slice(1)]));
+    }
   }
-  fs.writeFileSync(CONFIG_PATH, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  if (!['log_only', 'start_only', 'auto_retest'].includes(next.devcollabAutoStatus)) {
+    next.devcollabAutoStatus = 'start_only';
+  }
+  const timeoutMin = Number.parseInt(next.runningTimeoutMinutes, 10);
+  next.runningTimeoutMinutes = Number.isFinite(timeoutMin) ? Math.min(720, Math.max(10, timeoutMin)) : 90;
+
+  const tmpCfg = `${CONFIG_PATH}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpCfg, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  try {
+    fs.renameSync(tmpCfg, CONFIG_PATH);
+  } catch {
+    fs.copyFileSync(tmpCfg, CONFIG_PATH);
+    try { fs.unlinkSync(tmpCfg); } catch { /* ignore */ }
+  }
   syncSidecarSchedule(next);
   return next;
 }
 
-function loadState() {
+const STATE_LOCK_PATH = path.join(DATA_DIR, '.state.lock');
+
+function sleepSync(ms) {
   try {
-    const raw = fs.readFileSync(STATE_PATH, 'utf8');
-    const parsed = JSON.parse(raw);
-    return {
-      recentRepos: Array.isArray(parsed.recentRepos) ? parsed.recentRepos : [],
-      tasks: Array.isArray(parsed.tasks) ? parsed.tasks : [],
-      devServers: parsed.devServers && typeof parsed.devServers === 'object' ? parsed.devServers : {},
-      lastSyncAt: parsed.lastSyncAt || null,
-      lastRunAt: parsed.lastRunAt || null,
-    };
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
   } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) { /* busy wait fallback */ }
+  }
+}
+
+function acquireStateLock(timeoutMs = 3000) {
+  ensureDir(DATA_DIR);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const fd = fs.openSync(STATE_LOCK_PATH, 'wx');
+      try {
+        fs.writeSync(fd, `${process.pid}:${Date.now()}`);
+      } finally {
+        fs.closeSync(fd);
+      }
+      return true;
+    } catch (err) {
+      if (err && err.code === 'EEXIST') {
+        try {
+          const stat = fs.statSync(STATE_LOCK_PATH);
+          if (Date.now() - stat.mtimeMs > 15000) {
+            fs.unlinkSync(STATE_LOCK_PATH);
+            continue;
+          }
+        } catch {
+          continue;
+        }
+        sleepSync(25);
+        continue;
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
+function releaseStateLock(acquired) {
+  if (!acquired) return;
+  try {
+    fs.unlinkSync(STATE_LOCK_PATH);
+  } catch {
+    // ignore
+  }
+}
+
+function withStateLock(fn) {
+  const locked = acquireStateLock();
+  try {
+    return fn();
+  } finally {
+    releaseStateLock(locked);
+  }
+}
+
+function normalizeTaskDevcollabItems(task) {
+  if (!task || typeof task !== 'object') return task;
+  const items = Array.isArray(task.devcollabItems) ? task.devcollabItems.filter((x) => x && (x.id || x.code)) : [];
+  if (items.length === 0 && task.devcollabId) {
+    items.push({
+      id: task.devcollabId,
+      kind: task.devcollabKind || '',
+      code: task.devcollabCode || '',
+      title: task.title || '',
+      requirementId: task.requirementId || '',
+      state: task.devcollabState || '',
+    });
+  }
+  task.devcollabItems = items;
+  return task;
+}
+
+function loadState() {
+  if (!fs.existsSync(STATE_PATH)) {
     return { recentRepos: [], tasks: [], devServers: {}, lastSyncAt: null, lastRunAt: null };
   }
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const raw = fs.readFileSync(STATE_PATH, 'utf8');
+      if (!raw.trim()) {
+        return { recentRepos: [], tasks: [], devServers: {}, lastSyncAt: null, lastRunAt: null };
+      }
+      const parsed = JSON.parse(raw);
+      return {
+        recentRepos: Array.isArray(parsed.recentRepos) ? parsed.recentRepos.filter(Boolean) : [],
+        tasks: Array.isArray(parsed.tasks) ? parsed.tasks.map((t) => normalizeTaskDevcollabItems({ ...t })) : [],
+        devServers: parsed.devServers && typeof parsed.devServers === 'object' ? parsed.devServers : {},
+        lastSyncAt: parsed.lastSyncAt || null,
+        lastRunAt: parsed.lastRunAt || null,
+      };
+    } catch (err) {
+      lastErr = err;
+      sleepSync(30);
+    }
+  }
+  // 备份损坏文件，防止下一次写入静默清空数据
+  try {
+    const backup = `${STATE_PATH}.corrupt.${Date.now()}`;
+    fs.copyFileSync(STATE_PATH, backup);
+  } catch {
+    // ignore
+  }
+  if (lastErr) {
+    process.stderr.write(`[session-worktree] state.json 解析失败（已备份）：${lastErr.message}\n`);
+  }
+  return { recentRepos: [], tasks: [], devServers: {}, lastSyncAt: null, lastRunAt: null };
 }
 
 function saveState(state) {
   ensureDir(DATA_DIR);
-  fs.writeFileSync(STATE_PATH, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+  const content = `${JSON.stringify(state, null, 2)}\n`;
+  const tmpPath = path.join(DATA_DIR, `.state.${process.pid}.${Date.now()}.${crypto.randomBytes(2).toString('hex')}.tmp`);
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    try {
+      fs.renameSync(tmpPath, STATE_PATH);
+    } catch (renameErr) {
+      if (renameErr && ['EPERM', 'EBUSY', 'EACCES', 'EXDEV'].includes(renameErr.code)) {
+        fs.copyFileSync(tmpPath, STATE_PATH);
+        try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+      } else {
+        throw renameErr;
+      }
+    }
+  } catch (err) {
+    try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+    throw err;
+  }
   return state;
 }
 
@@ -175,12 +444,14 @@ function normalizeComparePath(p) {
 function recordRecentRepo(repoPath) {
   if (!repoPath || !fs.existsSync(repoPath)) return;
   const norm = normalizeDisplayPath(path.resolve(repoPath));
-  const state = loadState();
-  const filtered = state.recentRepos.filter(
-    (r) => normalizeComparePath(r) !== normalizeComparePath(norm)
-  );
-  state.recentRepos = [norm, ...filtered].slice(0, 12);
-  saveState(state);
+  withStateLock(() => {
+    const state = loadState();
+    const filtered = state.recentRepos.filter(
+      (r) => normalizeComparePath(r) !== normalizeComparePath(norm)
+    );
+    state.recentRepos = [norm, ...filtered].slice(0, 12);
+    saveState(state);
+  });
 }
 
 function runGit(args, cwd, timeout = 15000) {
@@ -1856,7 +2127,18 @@ async function createOrRenameBranch(args) {
     wtPath = path.join(worktreeBase, `${folder}-${crypto.randomBytes(2).toString('hex')}`);
   }
 
+  const remoteName = config.remote || 'origin';
+  const hasRemote = Boolean(remoteName && runGit(['remote', 'get-url', remoteName], repoRoot, 3000).ok);
+  if (hasRemote) {
+    // 尝试同步远端同名分支（远端不存在则静默跳过）
+    runGit(['fetch', remoteName, branchName], repoRoot, Math.min(config.fetchTimeoutMs || 8000, 8000));
+  }
+
   const branchExists = runGit(['rev-parse', '--verify', '--quiet', `refs/heads/${branchName}`], repoRoot, 3000).ok;
+  const remoteBranchRef = hasRemote ? `${remoteName}/${branchName}` : '';
+  const remoteBranchExists = Boolean(
+    hasRemote && runGit(['rev-parse', '--verify', '--quiet', `refs/remotes/${remoteBranchRef}`], repoRoot, 3000).ok
+  );
 
   // 若目标分支正被主仓库占着，尝试在主仓库干净的前提下自动切回基准分支释放，否则友好报错
   if (branchExists) {
@@ -1880,11 +2162,25 @@ async function createOrRenameBranch(args) {
 
   const gitArgs = branchExists
     ? ['worktree', 'add', wtPath, branchName]
-    : ['worktree', 'add', '-b', branchName, wtPath, baseRef];
+    : remoteBranchExists
+      ? ['worktree', 'add', '--track', '-b', branchName, wtPath, remoteBranchRef]
+      : ['worktree', 'add', '-b', branchName, wtPath, baseRef];
 
   const addRes = runGit(gitArgs, repoRoot, 20000);
   if (!addRes.ok) {
     throw new Error(`创建 Worktree 失败：${addRes.stderr}`);
+  }
+
+  let remoteSyncNote = '';
+  if (branchExists && remoteBranchExists) {
+    const ffRes = runGit(['merge', '--ff-only', remoteBranchRef], wtPath, 8000);
+    if (ffRes.ok) {
+      if (!/Already up to date/i.test(ffRes.stdout)) {
+        remoteSyncNote = `（已快进同步 ${remoteBranchRef}）`;
+      }
+    } else {
+      remoteSyncNote = `（提示：本地 ${branchName} 与 ${remoteBranchRef} 存在分叉，已保留本地提交未覆盖）`;
+    }
   }
 
   const displayPath = normalizeDisplayPath(wtPath);
@@ -1899,7 +2195,7 @@ async function createOrRenameBranch(args) {
     repoRoot,
     worktreePath: displayPath,
     branchName,
-    baseRef,
+    baseRef: remoteBranchExists && !branchExists ? remoteBranchRef : baseRef,
     fetchedFromRemote,
     fetchNote,
     envReady: envInit.envReady,
@@ -1907,8 +2203,10 @@ async function createOrRenameBranch(args) {
     nodeModulesMode: envInit.nodeModulesMode || '',
     envWarnings: envInit.warnings,
     message: branchExists
-      ? `已基于已有本地分支 ${branchName} 挂载独立 Worktree${envInit.cloningInBackground ? '（正在后台硬链克隆依赖）' : '并配好运行环境'}：${displayPath}`
-      : `已基于 ${baseRef}${fetchedFromRemote ? '（已同步最新）' : ''} 创建分支 ${branchName} 及 Worktree${envInit.cloningInBackground ? '（正在后台硬链克隆依赖）' : '并配好运行环境'}：${displayPath}`,
+      ? `已基于已有本地分支 ${branchName}${remoteSyncNote} 挂载独立 Worktree${envInit.cloningInBackground ? '（正在后台硬链克隆依赖）' : '并配好运行环境'}：${displayPath}`
+      : remoteBranchExists
+        ? `已检出远端已有分支 ${remoteBranchRef} 并挂载独立 Worktree${envInit.cloningInBackground ? '（正在后台硬链克隆依赖）' : '并配好运行环境'}：${displayPath}`
+        : `已基于 ${baseRef}${fetchedFromRemote ? '（已同步最新）' : ''} 创建分支 ${branchName} 及 Worktree${envInit.cloningInBackground ? '（正在后台硬链克隆依赖）' : '并配好运行环境'}：${displayPath}`,
   };
 }
 
@@ -2332,14 +2630,16 @@ function getWorktreeDiff(args) {
 }
 
 function bindTaskWorktree(taskId, info) {
-  const state = loadState();
-  const task = state.tasks.find((t) => t.id === taskId);
-  if (!task) return;
-  if (info.branchName) task.branchName = info.branchName;
-  if (info.worktreePath) task.worktreePath = info.worktreePath;
-  if (info.repoPath) task.repoPath = info.repoPath;
-  task.updatedAt = new Date().toISOString();
-  saveState(state);
+  withStateLock(() => {
+    const state = loadState();
+    const task = state.tasks.find((t) => t.id === taskId);
+    if (!task) return;
+    if (info.branchName) task.branchName = info.branchName;
+    if (info.worktreePath) task.worktreePath = info.worktreePath;
+    if (info.repoPath) task.repoPath = info.repoPath;
+    task.updatedAt = new Date().toISOString();
+    saveState(state);
+  });
 }
 
 function findLocalSheetPath(cfg) {
@@ -2390,201 +2690,399 @@ function appendSheetRowTool(args = {}) {
     docUrl,
     apiDocUrl,
     aiFlag,
+    frontendOnly: args.frontendOnly !== undefined ? args.frontendOnly : Boolean(task?.frontendOnly),
     remark: remarkParts.join(' | '),
     force: Boolean(args.force),
   });
 
   if (task && res.ok) {
-    task.sheetSynced = true;
-    task.updatedAt = new Date().toISOString();
-    saveState(state);
+    withStateLock(() => {
+      const s = loadState();
+      const target = s.tasks.find((t) => t.id === task.id);
+      if (target) {
+        target.sheetSynced = true;
+        target.updatedAt = new Date().toISOString();
+        saveState(s);
+      }
+    });
   }
 
   return res;
 }
 
-function upsertTasks(args) {
-  const state = loadState();
-  const items = Array.isArray(args.tasks) ? args.tasks : [];
-  let added = 0;
-  let updated = 0;
-
-  for (const raw of items) {
-    const branchName = String(raw.branchName || '').trim();
-    const title = String(raw.title || '').trim();
-    const devcollabId = String(raw.devcollabId || '').trim();
-    if (!branchName && !title && !devcollabId) continue;
-
-    const existing = state.tasks.find(
-      (t) =>
-        (raw.id && t.id === raw.id) ||
-        (devcollabId && t.devcollabId && t.devcollabId === devcollabId) ||
-        (branchName && t.branchName && t.branchName.toLowerCase() === branchName.toLowerCase())
-    );
-    const now = new Date().toISOString();
-    const overwriteEmpty = Boolean(raw.overwriteEmpty);
-
-    if (existing) {
-      if (raw.branchName !== undefined && (overwriteEmpty || branchName)) existing.branchName = branchName;
-      if (raw.title !== undefined && (overwriteEmpty || title)) existing.title = title;
-      if (raw.docUrl !== undefined && (overwriteEmpty || String(raw.docUrl || '').trim())) {
-        existing.docUrl = String(raw.docUrl || '').trim();
-      }
-      if (raw.apiDocUrl !== undefined && (overwriteEmpty || String(raw.apiDocUrl || '').trim())) {
-        existing.apiDocUrl = String(raw.apiDocUrl || '').trim();
-      }
-      if (raw.zentaoUrl !== undefined && (overwriteEmpty || String(raw.zentaoUrl || '').trim())) {
-        existing.zentaoUrl = String(raw.zentaoUrl || '').trim();
-      }
-      if (raw.remark !== undefined && (overwriteEmpty || String(raw.remark || '').trim())) {
-        existing.remark = String(raw.remark || '').trim();
-      }
-      if (raw.aiFlag !== undefined) existing.aiFlag = String(raw.aiFlag || '').trim();
-      if (raw.status) existing.status = raw.status;
-      if (raw.repoPath) existing.repoPath = normalizeDisplayPath(raw.repoPath);
-
-      // DevCollab metadata merge
-      if (devcollabId) existing.devcollabId = devcollabId;
-      if (raw.devcollabKind !== undefined) existing.devcollabKind = String(raw.devcollabKind || '').trim();
-      if (raw.devcollabCode !== undefined) existing.devcollabCode = String(raw.devcollabCode || '').trim();
-      if (raw.requirementId !== undefined) existing.requirementId = String(raw.requirementId || '').trim();
-      if (raw.devcollabState !== undefined) existing.devcollabState = String(raw.devcollabState || '').trim();
-      if (raw.isHistoricalBug !== undefined) existing.isHistoricalBug = Boolean(raw.isHistoricalBug);
-      if (raw.sheetSynced !== undefined) existing.sheetSynced = Boolean(raw.sheetSynced);
-
-      if (raw.source) {
-        const prevSrc = existing.source || 'sheet';
-        if (prevSrc !== raw.source && (prevSrc === 'sheet' || prevSrc === 'devcollab') && (raw.source === 'sheet' || raw.source === 'devcollab')) {
-          existing.source = 'merged';
-        } else if (prevSrc !== 'merged') {
-          existing.source = raw.source;
-        }
-      }
-
-      existing.updatedAt = now;
-      updated++;
-    } else {
-      const inferredSource = raw.source || (devcollabId ? 'devcollab' : 'sheet');
-      state.tasks.unshift({
-        id: raw.id || `task-${crypto.randomBytes(4).toString('hex')}`,
-        source: inferredSource,
-        branchName,
-        title: title || branchName || devcollabId,
-        docUrl: String(raw.docUrl || '').trim(),
-        apiDocUrl: String(raw.apiDocUrl || '').trim(),
-        zentaoUrl: String(raw.zentaoUrl || '').trim(),
-        remark: String(raw.remark || '').trim(),
-        aiFlag: String(raw.aiFlag || '待执行').trim(),
-        devcollabKind: String(raw.devcollabKind || '').trim(),
-        devcollabId,
-        devcollabCode: String(raw.devcollabCode || '').trim(),
-        requirementId: String(raw.requirementId || '').trim(),
-        devcollabState: String(raw.devcollabState || '').trim(),
-        isHistoricalBug: Boolean(raw.isHistoricalBug),
-        sheetSynced: raw.sheetSynced !== undefined ? Boolean(raw.sheetSynced) : inferredSource === 'sheet',
-        status: raw.status || 'pending',
-        repoPath: raw.repoPath ? normalizeDisplayPath(raw.repoPath) : '',
-        worktreePath: raw.worktreePath ? normalizeDisplayPath(raw.worktreePath) : '',
-        conversationId: raw.conversationId || '',
-        startedAt: raw.startedAt || '',
-        progressText: raw.progressText || '',
-        progressPercent: Number.isFinite(Number(raw.progressPercent)) ? Number(raw.progressPercent) : null,
-        progressLogs: Array.isArray(raw.progressLogs) ? raw.progressLogs.slice(-10) : [],
-        commitSummary: raw.commitSummary || '',
-        lastError: raw.lastError || '',
-        createdAt: now,
-        updatedAt: now,
-      });
-      added++;
-    }
+function mergeDevcollabItem(items, incoming) {
+  const list = Array.isArray(items) ? items.map((x) => ({ ...x })) : [];
+  if (!incoming || (!incoming.id && !incoming.code)) return list;
+  const idx = list.findIndex(
+    (x) => (incoming.id && x.id === incoming.id) || (incoming.code && x.code && x.code === incoming.code)
+  );
+  if (idx >= 0) {
+    const prev = list[idx];
+    list[idx] = {
+      id: incoming.id || prev.id || '',
+      kind: incoming.kind || prev.kind || '',
+      code: incoming.code || prev.code || '',
+      title: incoming.title || prev.title || '',
+      requirementId: incoming.requirementId || prev.requirementId || '',
+      state: incoming.state || prev.state || '',
+    };
+  } else {
+    list.push({
+      id: incoming.id || '',
+      kind: incoming.kind || '',
+      code: incoming.code || '',
+      title: incoming.title || '',
+      requirementId: incoming.requirementId || '',
+      state: incoming.state || '',
+    });
   }
+  return list;
+}
 
-  state.lastSyncAt = new Date().toISOString();
-  saveState(state);
-  return { added, updated, total: state.tasks.length, tasks: state.tasks };
+function upsertTasks(args) {
+  return withStateLock(() => {
+    const state = loadState();
+    const items = Array.isArray(args.tasks) ? args.tasks : [];
+    let added = 0;
+    let updated = 0;
+
+    for (const raw of items) {
+      const branchName = String(raw.branchName || '').trim();
+      const title = String(raw.title || '').trim();
+      const devcollabId = String(raw.devcollabId || '').trim();
+      const devcollabCode = String(raw.devcollabCode || '').trim();
+      if (!branchName && !title && !devcollabId) continue;
+
+      const existing = state.tasks.find(
+        (t) =>
+          (raw.id && t.id === raw.id) ||
+          (devcollabId && (t.devcollabId === devcollabId || (Array.isArray(t.devcollabItems) && t.devcollabItems.some((d) => d.id === devcollabId)))) ||
+          (branchName && t.branchName && t.branchName.toLowerCase() === branchName.toLowerCase())
+      );
+      const now = new Date().toISOString();
+      const overwriteEmpty = Boolean(raw.overwriteEmpty);
+
+      if (existing) {
+        normalizeTaskDevcollabItems(existing);
+        if (raw.branchName !== undefined && (overwriteEmpty || branchName)) existing.branchName = branchName;
+
+        // 判断是否为同一分支新追加的另一个 DevCollab 项（避免覆写原标题与旧缺陷关联）
+        const isAdditionalDevcollab = Boolean(
+          devcollabId &&
+          existing.devcollabItems.length > 0 &&
+          !existing.devcollabItems.some((d) => d.id === devcollabId) &&
+          !overwriteEmpty
+        );
+
+        if (raw.title !== undefined && (overwriteEmpty || title)) {
+          if (isAdditionalDevcollab && existing.title && !existing.title.includes(title)) {
+            existing.title = `${existing.title} / ${title}`;
+          } else {
+            existing.title = title;
+          }
+        }
+        if (raw.docUrl !== undefined && (overwriteEmpty || String(raw.docUrl || '').trim())) {
+          existing.docUrl = String(raw.docUrl || '').trim();
+        }
+        if (raw.apiDocUrl !== undefined && (overwriteEmpty || String(raw.apiDocUrl || '').trim())) {
+          existing.apiDocUrl = String(raw.apiDocUrl || '').trim();
+        }
+        if (raw.zentaoUrl !== undefined && (overwriteEmpty || String(raw.zentaoUrl || '').trim())) {
+          existing.zentaoUrl = String(raw.zentaoUrl || '').trim();
+        }
+        if (raw.remark !== undefined && (overwriteEmpty || String(raw.remark || '').trim())) {
+          existing.remark = String(raw.remark || '').trim();
+        }
+        if (raw.aiFlag !== undefined) existing.aiFlag = String(raw.aiFlag || '').trim();
+        if (raw.frontendOnly !== undefined) existing.frontendOnly = Boolean(raw.frontendOnly);
+        if (raw.status) existing.status = raw.status;
+        if (raw.repoPath !== undefined && (overwriteEmpty || String(raw.repoPath || '').trim())) {
+          existing.repoPath = raw.repoPath ? normalizeDisplayPath(raw.repoPath) : '';
+        }
+
+        // DevCollab 多项无损合并（保留旧关联，不覆盖同分支其他缺陷）
+        if (Array.isArray(raw.devcollabItems)) {
+          let mergedItems = overwriteEmpty ? [] : existing.devcollabItems;
+          for (const it of raw.devcollabItems) {
+            mergedItems = mergeDevcollabItem(mergedItems, it);
+          }
+          existing.devcollabItems = mergedItems;
+        }
+        if (devcollabId || devcollabCode) {
+          existing.devcollabItems = mergeDevcollabItem(existing.devcollabItems, {
+            id: devcollabId,
+            kind: String(raw.devcollabKind || '').trim(),
+            code: devcollabCode,
+            title,
+            requirementId: String(raw.requirementId || '').trim(),
+            state: String(raw.devcollabState || '').trim(),
+          });
+          existing.devcollabId = devcollabId || existing.devcollabId;
+          if (raw.devcollabKind !== undefined) existing.devcollabKind = String(raw.devcollabKind || '').trim();
+          if (raw.devcollabCode !== undefined) existing.devcollabCode = devcollabCode;
+          if (raw.requirementId !== undefined) existing.requirementId = String(raw.requirementId || '').trim();
+          if (raw.devcollabState !== undefined) existing.devcollabState = String(raw.devcollabState || '').trim();
+        }
+        if (raw.isHistoricalBug !== undefined) existing.isHistoricalBug = Boolean(raw.isHistoricalBug);
+        if (raw.sheetSynced !== undefined) existing.sheetSynced = Boolean(raw.sheetSynced);
+
+        if (raw.source) {
+          const prevSrc = existing.source || 'sheet';
+          if (prevSrc !== raw.source && (prevSrc === 'sheet' || prevSrc === 'devcollab') && (raw.source === 'sheet' || raw.source === 'devcollab')) {
+            existing.source = 'merged';
+          } else if (prevSrc !== 'merged') {
+            existing.source = raw.source;
+          }
+        }
+
+        existing.updatedAt = now;
+        updated++;
+      } else {
+        const inferredSource = raw.source || (devcollabId ? 'devcollab' : 'sheet');
+        let devcollabItems = Array.isArray(raw.devcollabItems)
+          ? raw.devcollabItems.filter((x) => x && (x.id || x.code))
+          : [];
+        if (devcollabId || devcollabCode) {
+          devcollabItems = mergeDevcollabItem(devcollabItems, {
+            id: devcollabId,
+            kind: String(raw.devcollabKind || '').trim(),
+            code: devcollabCode,
+            title: title || branchName || devcollabId,
+            requirementId: String(raw.requirementId || '').trim(),
+            state: String(raw.devcollabState || '').trim(),
+          });
+        }
+        state.tasks.unshift({
+          id: raw.id || `task-${crypto.randomBytes(4).toString('hex')}`,
+          source: inferredSource,
+          branchName,
+          title: title || branchName || devcollabId,
+          docUrl: String(raw.docUrl || '').trim(),
+          apiDocUrl: String(raw.apiDocUrl || '').trim(),
+          zentaoUrl: String(raw.zentaoUrl || '').trim(),
+          remark: String(raw.remark || '').trim(),
+          aiFlag: String(raw.aiFlag || '待执行').trim(),
+          frontendOnly: Boolean(raw.frontendOnly),
+          devcollabKind: String(raw.devcollabKind || '').trim(),
+          devcollabId,
+          devcollabCode,
+          devcollabItems,
+          requirementId: String(raw.requirementId || '').trim(),
+          devcollabState: String(raw.devcollabState || '').trim(),
+          isHistoricalBug: Boolean(raw.isHistoricalBug),
+          sheetSynced: raw.sheetSynced !== undefined ? Boolean(raw.sheetSynced) : inferredSource === 'sheet',
+          status: raw.status || 'pending',
+          repoPath: raw.repoPath ? normalizeDisplayPath(raw.repoPath) : '',
+          worktreePath: raw.worktreePath ? normalizeDisplayPath(raw.worktreePath) : '',
+          conversationId: raw.conversationId || '',
+          startedAt: raw.startedAt || '',
+          progressText: raw.progressText || '',
+          progressPercent: Number.isFinite(Number(raw.progressPercent)) ? Number(raw.progressPercent) : null,
+          progressLogs: Array.isArray(raw.progressLogs) ? raw.progressLogs.slice(-10) : [],
+          commitSummary: raw.commitSummary || '',
+          lastError: raw.lastError || '',
+          createdAt: now,
+          updatedAt: now,
+        });
+        added++;
+      }
+    }
+
+    state.lastSyncAt = new Date().toISOString();
+    saveState(state);
+    return { added, updated, total: state.tasks.length, tasks: state.tasks };
+  });
 }
 
 function updateTaskStatus(args) {
-  const state = loadState();
-  const task = state.tasks.find(
-    (t) => (args.id && t.id === args.id) || (args.branchName && t.branchName === args.branchName)
-  );
-  if (!task) throw new Error('未找到对应任务');
+  return withStateLock(() => {
+    const state = loadState();
+    const task = state.tasks.find(
+      (t) => (args.id && t.id === args.id) || (args.branchName && t.branchName === args.branchName)
+    );
+    if (!task) throw new Error('未找到对应任务');
 
-  const now = new Date().toISOString();
-  const prevStatus = task.status;
+    const now = new Date().toISOString();
+    const prevStatus = task.status;
 
-  if (args.status) task.status = args.status;
-  if (args.worktreePath !== undefined) task.worktreePath = normalizeDisplayPath(args.worktreePath);
-  if (args.conversationId !== undefined) task.conversationId = String(args.conversationId || '');
-  if (args.commitSummary !== undefined) task.commitSummary = String(args.commitSummary || '');
-  if (args.lastError !== undefined) task.lastError = String(args.lastError || '');
+    if (args.status) task.status = args.status;
+    if (args.worktreePath !== undefined) task.worktreePath = normalizeDisplayPath(args.worktreePath);
+    if (args.conversationId !== undefined) task.conversationId = String(args.conversationId || '');
+    if (args.commitSummary !== undefined) task.commitSummary = String(args.commitSummary || '');
+    if (args.lastError !== undefined) task.lastError = String(args.lastError || '');
 
-  if (args.status === 'running' && (prevStatus !== 'running' || !task.startedAt)) {
-    task.startedAt = args.startedAt || now;
-  }
+    if (args.status === 'running' && (prevStatus !== 'running' || !task.startedAt)) {
+      task.startedAt = args.startedAt || now;
+    }
 
-  if (args.status === 'pending') {
-    if (args.conversationId === undefined) task.conversationId = '';
-    if (args.progressText === undefined) task.progressText = '';
-    if (args.progressPercent === undefined) task.progressPercent = null;
-    if (args.lastError === undefined) task.lastError = '';
-    task.startedAt = '';
-    task.progressLogs = [];
-  }
+    if (args.status === 'pending') {
+      if (args.conversationId === undefined) task.conversationId = '';
+      if (args.progressText === undefined) task.progressText = '';
+      if (args.progressPercent === undefined) task.progressPercent = null;
+      if (args.lastError === undefined) task.lastError = '';
+      task.startedAt = '';
+      task.progressLogs = [];
+    }
 
-  if (args.progressPercent !== undefined) {
-    if (args.progressPercent === null || args.progressPercent === '') {
-      task.progressPercent = null;
-    } else {
-      const pct = Math.round(Number(args.progressPercent));
-      if (Number.isFinite(pct)) {
-        task.progressPercent = Math.min(100, Math.max(0, pct));
+    if (args.progressPercent !== undefined) {
+      if (args.progressPercent === null || args.progressPercent === '') {
+        task.progressPercent = null;
+      } else {
+        const pct = Math.round(Number(args.progressPercent));
+        if (Number.isFinite(pct)) {
+          task.progressPercent = Math.min(100, Math.max(0, pct));
+        }
       }
     }
-  }
 
-  if (args.progressText !== undefined) {
-    const text = String(args.progressText || '').trim();
-    task.progressText = text;
-    if (text) {
-      const logs = Array.isArray(task.progressLogs) ? [...task.progressLogs] : [];
-      const last = logs[logs.length - 1];
-      if (!last || last.text !== text || last.percent !== task.progressPercent) {
-        logs.push({ at: now, text, percent: task.progressPercent ?? null });
+    if (args.progressText !== undefined) {
+      const text = String(args.progressText || '').trim();
+      task.progressText = text;
+      if (text) {
+        const logs = Array.isArray(task.progressLogs) ? [...task.progressLogs] : [];
+        const last = logs[logs.length - 1];
+        if (!last || last.text !== text || last.percent !== task.progressPercent) {
+          logs.push({ at: now, text, percent: task.progressPercent ?? null });
+        }
+        task.progressLogs = logs.slice(-10);
       }
-      task.progressLogs = logs.slice(-10);
     }
-  }
 
-  if (args.status === 'review') {
-    if (args.progressPercent === undefined) task.progressPercent = 100;
-    if (args.progressText === undefined) task.progressText = '已完成本地提交，等待审阅';
-  } else if (args.status === 'done') {
-    if (args.progressPercent === undefined) task.progressPercent = 100;
-    if (args.progressText === undefined) task.progressText = '已审阅通过';
-  }
+    if (args.status === 'review') {
+      if (args.progressPercent === undefined) task.progressPercent = 100;
+      if (args.progressText === undefined) task.progressText = '已完成本地提交，等待审阅';
+    } else if (args.status === 'done') {
+      if (args.progressPercent === undefined) task.progressPercent = 100;
+      if (args.progressText === undefined) task.progressText = '已审阅通过';
+    }
 
-  task.updatedAt = now;
-  saveState(state);
-  return task;
+    task.updatedAt = now;
+    saveState(state);
+    return task;
+  });
 }
 
 function deleteTask(args) {
-  const state = loadState();
-  const before = state.tasks.length;
-  state.tasks = state.tasks.filter(
-    (t) => t.id !== args.id && (!args.branchName || t.branchName !== args.branchName)
-  );
-  saveState(state);
-  return { deleted: before - state.tasks.length, total: state.tasks.length };
+  return withStateLock(() => {
+    const state = loadState();
+    const before = state.tasks.length;
+    state.tasks = state.tasks.filter(
+      (t) => t.id !== args.id && (!args.branchName || t.branchName !== args.branchName)
+    );
+    saveState(state);
+    return { deleted: before - state.tasks.length, total: state.tasks.length };
+  });
 }
 
-function buildAutoTaskPrompt(task, repoRoot, worktreePath) {
-  const hasDevcollab = Boolean(task.devcollabId);
-  const isDefect = task.devcollabKind === 'defect';
+async function probeConversationAlive(conversationId) {
+  const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  if (!lsAddr || !csrf || !conversationId) return null;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 2000);
+    try {
+      const resp = await fetch(`http://${lsAddr}/product.v1.ConversationService/GetConversation`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': csrf,
+        },
+        body: JSON.stringify({ conversationId }),
+        signal: ctrl.signal,
+      });
+      if (resp.status === 404) return { alive: false, reason: '后台会话已不存在' };
+      if (!resp.ok) return null;
+      const data = await resp.json();
+      const conv = data?.conversation || data;
+      const runState = String(conv?.runState || conv?.status || '').toUpperCase();
+      if (['FAILED', 'CANCELLED', 'ERROR', 'TERMINATED'].some((s) => runState.includes(s))) {
+        return { alive: false, reason: `后台会话状态为 ${runState}` };
+      }
+      if (['IDLE', 'COMPLETED', 'DONE', 'WAITING_FOR_USER'].some((s) => runState.includes(s))) {
+        return { alive: false, idle: true, reason: `后台会话已停止运行（${runState}）且未提交审阅` };
+      }
+      return { alive: true };
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
+}
+
+async function reconcileRunningTasks() {
+  const cfg = loadConfig();
+  const timeoutMinutes = Math.max(10, Number.parseInt(cfg.runningTimeoutMinutes, 10) || 90);
+  const timeoutMs = timeoutMinutes * 60 * 1000;
+  const snapshot = loadState();
+  const running = snapshot.tasks.filter((t) => t.status === 'running');
+  if (running.length === 0) return [];
+
+  const toFail = [];
+  const now = Date.now();
+  for (const t of running) {
+    const lastTs = new Date(t.updatedAt || t.startedAt || t.createdAt || 0).getTime();
+    const silentMs = Number.isFinite(lastTs) && lastTs > 0 ? Math.max(0, now - lastTs) : 0;
+
+    if (silentMs >= timeoutMs) {
+      toFail.push({
+        id: t.id,
+        reason: `后台会话超过 ${timeoutMinutes} 分钟未上报进度，已自动回收并发槽（请检查会话日志或重新派发）`,
+      });
+      continue;
+    }
+
+    if (t.conversationId && silentMs >= 180000) {
+      const probe = await probeConversationAlive(t.conversationId);
+      if (probe && probe.alive === false) {
+        toFail.push({
+          id: t.id,
+          reason: `${probe.reason}，已自动释放并发槽（可重新派发或手动查看隔离目录）`,
+        });
+      }
+    }
+  }
+
+  if (toFail.length === 0) return [];
+
+  const recovered = [];
+  withStateLock(() => {
+    const state = loadState();
+    const tsIso = new Date().toISOString();
+    for (const item of toFail) {
+      const target = state.tasks.find((t) => t.id === item.id && t.status === 'running');
+      if (!target) continue;
+      target.status = 'failed';
+      target.lastError = item.reason;
+      target.progressText = '会话异常或超时，已自动回收';
+      target.updatedAt = tsIso;
+      recovered.push({ id: target.id, branchName: target.branchName, reason: item.reason });
+    }
+    if (recovered.length > 0) saveState(state);
+  });
+  return recovered;
+}
+
+function getTaskDevcollabItems(task) {
+  normalizeTaskDevcollabItems(task);
+  return Array.isArray(task.devcollabItems) ? task.devcollabItems : [];
+}
+
+function buildAutoTaskPrompt(task, repoRoot, worktreePath, config = loadConfig()) {
+  const dcItems = getTaskDevcollabItems(task);
+  const hasDevcollab = dcItems.length > 0 || Boolean(task.devcollabId);
+  const defectItems = dcItems.filter((x) => x.kind === 'defect' || (!x.kind && task.devcollabKind === 'defect'));
+  const isDefect = defectItems.length > 0 || task.devcollabKind === 'defect';
+  const isFrontendOnly = Boolean(task.frontendOnly);
+  const autoStatus = config.devcollabAutoStatus || 'start_only';
+  const isAutoRetest = autoStatus === 'auto_retest';
+
   const lines = [
-    `你正在执行由 session-worktree 自动派发的后台开发任务，请严格在专属隔离目录中完成，并在本地 commit 后停止等待用户审阅（严禁 git push）。`,
+    isAutoRetest
+      ? `你正在执行由 session-worktree 自动派发的后台开发任务，请严格在专属隔离目录中完成开发、自测与测试环境交付闭环。`
+      : `你正在执行由 session-worktree 自动派发的后台开发任务，请严格在专属隔离目录中完成，并在本地 commit 后停止等待用户审阅（严禁 git push）。`,
     ``,
     `## 任务信息`,
     `- 需求/缺陷说明：${task.title}`,
@@ -2593,22 +3091,51 @@ function buildAutoTaskPrompt(task, repoRoot, worktreePath) {
     `- 专属隔离目录（Worktree）：${worktreePath}`,
   ];
   if (hasDevcollab) {
-    lines.push(`- DevCollab 来源：${isDefect ? '缺陷 (defect)' : '任务 (task)'}${task.devcollabCode ? ` / 编号 ${task.devcollabCode}` : ''}（ID: ${task.devcollabId}）`);
-    if (task.requirementId) lines.push(`- DevCollab 关联需求 ID：${task.requirementId}`);
+    if (dcItems.length > 1) {
+      lines.push(`- 关联 DevCollab 条目（共 ${dcItems.length} 项，请全部排查处理）：`);
+      for (const item of dcItems) {
+        lines.push(`  * [${item.kind === 'defect' ? '缺陷' : '任务'}] ${item.code || item.id}（UUID: ${item.id}）：${item.title || ''}${item.requirementId ? ` / 关联需求 ${item.requirementId}` : ''}`);
+      }
+    } else {
+      const only = dcItems[0] || { id: task.devcollabId, kind: task.devcollabKind, code: task.devcollabCode, requirementId: task.requirementId };
+      lines.push(`- DevCollab 来源：${only.kind === 'defect' ? '缺陷 (defect)' : '任务 (task)'}${only.code ? ` / 编号 ${only.code}` : ''}（ID: ${only.id}）`);
+      if (only.requirementId || task.requirementId) lines.push(`- DevCollab 关联需求 ID：${only.requirementId || task.requirementId}`);
+    }
     if (task.isHistoricalBug) lines.push(`- 历史缺陷标记：是（已新建独立修复分支，非近期未上线需求引发）`);
   }
+  if (isFrontendOnly) lines.push(`- 是否纯前端：是（纯前端需求，无需后端联调文档，请直接基于需求文档与现有前端/既有接口实现）`);
   if (task.docUrl) lines.push(`- 需求文档：${task.docUrl}`);
   if (task.apiDocUrl) lines.push(`- 后端联调文档：${task.apiDocUrl}（请直接通过 feishu MCP 或 read_file 读取，不要打开浏览器）`);
   if (task.zentaoUrl) lines.push(`- 禅道链接：${task.zentaoUrl}`);
   if (task.remark) lines.push(`- 备注：${task.remark}`);
 
-  const docRule = hasDevcollab
-    ? `3. **优先读取 DevCollab 详情与相关文档**：\n   - 先调用 \`devcollab\` MCP 读取最新上下文（${isDefect ? `调用 \`get_defect(defectId="${task.devcollabId}")\`` : `调用 \`get_task(taskId="${task.devcollabId}")\``}${task.requirementId ? ` 与 \`get_requirement(requirementId="${task.requirementId}")\`` : ''}），完整获取需求正文（\`purpose / changeSpec / impactScope / acceptance\`）、缺陷复现步骤或外链 PRD/原型；\n   - 若附带需求文档或后端联调文档，按规范读取（飞书用 feishu MCP、本地 md 用 read_file、Apifox 用 CLI/MCP，**阅读接口联调文档严禁打开浏览器**）；\n   - 若本次为**纯前端改动或界面缺陷修复**（无需新增/变更后端接口），可直接推进开发；若确认依赖新后端接口但缺少联调文档，则停止开发并调用 \`update_task_status\` 保持 \`pending\`（在 \`lastError\` 注明等待补齐后端联调文档）。`
-    : `3. 必须先核对需求文档与后端联调文档是否齐全：若缺少后端联调文档，直接停止开发并调用 \`update_task_status\` 保持 \`pending\`（注明等待后端联调文档）。读取需求文档（企微文档走浏览器含配图，飞书用 feishu MCP）与后端联调文档（飞书用 feishu MCP、本地 md 用 read_file、Apifox 用 CLI/MCP，**阅读接口联调文档严禁打开浏览器**）。`;
+  const readCalls = dcItems.length > 0
+    ? dcItems.map((it) => (it.kind === 'defect' ? `\`get_defect(defectId="${it.id}")\`` : `\`get_task(taskId="${it.id}")\``)).join('、')
+    : (isDefect ? `\`get_defect(defectId="${task.devcollabId}")\`` : `\`get_task(taskId="${task.devcollabId}")\``);
 
-  const devcollabLogStep = hasDevcollab
-    ? `\n9. **回写 DevCollab 操作日志（严禁擅自改任务/缺陷状态）**：本地 commit 并更新工作台为 \`review\` 后，调用 \`devcollab\` 的 \`log_operation\`（\`kind: "implementation"\`、${isDefect ? `\`defectId: "${task.devcollabId}"\`` : `\`taskId: "${task.devcollabId}"\``}${task.requirementId ? `、\`requirementId: "${task.requirementId}"\`` : ''}、\`summary\` 填一句话实现摘要、\`detail\` 填 \`{ branch, commit, files }\`）。**不要调用 \`update_task_state\` 变更线上状态**，由用户审阅通过后自行推进。`
-    : '';
+  const startDefectHint =
+    isDefect && (autoStatus === 'start_only' || autoStatus === 'auto_retest')
+      ? `\n   - 读取缺陷详情后，若缺陷处于待处理（triage）状态，主动调用 \`devcollab\` 的 \`update_defect_state({ defectId: "<UUID>", action: "start" })\` 标记为「修复中」（注意不要传 \`lockVersion\`）。`
+      : '';
+
+  const docRule = hasDevcollab
+    ? `3. **优先读取 DevCollab 详情与相关文档**：\n   - 先调用 \`devcollab\` MCP 读取最新上下文（${readCalls}${task.requirementId ? ` 与 \`get_requirement(requirementId="${task.requirementId}")\`` : ''}），完整获取需求正文（\`purpose / changeSpec / impactScope / acceptance\`）、缺陷复现步骤或外链 PRD/原型；${startDefectHint}\n   - 若附带需求文档或后端联调文档，按规范读取（飞书用 feishu MCP、本地 md 用 read_file、Apifox 用 CLI/MCP，**阅读接口联调文档严禁打开浏览器**）；\n   - 若本次为**纯前端改动或界面缺陷修复**（无需新增/变更后端接口），可直接推进开发；若确认依赖新后端接口但缺少联调文档，则停止开发并调用 \`update_task_status\` 保持 \`pending\`（在 \`lastError\` 注明等待补齐后端联调文档）。`
+    : isFrontendOnly
+      ? `3. **纯前端需求（无需后端联调文档）**：表格已明确标记「是否纯前端 = 是」，请直接读取需求文档（飞书用 feishu MCP + \`node ai/scripts/feishu_doc_images.js\` 提取正文图片，企微文档走对应脚本/浏览器含配图）并基于现有前端代码与既有接口/字典直接推进开发，**切勿因缺少后端联调文档而中止开发**。`
+      : `3. 必须先核对需求文档与后端联调文档是否齐全：若缺少后端联调文档，直接停止开发并调用 \`update_task_status\` 保持 \`pending\`（注明等待后端联调文档）。读取需求文档（企微文档走浏览器含配图，飞书用 feishu MCP）与后端联调文档（飞书用 feishu MCP、本地 md 用 read_file、Apifox 用 CLI/MCP，**阅读接口联调文档严禁打开浏览器**）。`;
+
+  let devcollabStep = '';
+  if (hasDevcollab) {
+    const targetListDesc = dcItems.length > 0
+      ? dcItems.map((it) => `${it.kind === 'defect' ? 'defectId' : 'taskId'}: "${it.id}" (${it.code || it.kind})`).join('；')
+      : `${isDefect ? 'defectId' : 'taskId'}: "${task.devcollabId}"`;
+
+    if (isAutoRetest) {
+      devcollabStep = `\n9. **测试环境发布与 DevCollab 自动流转复测（\`auto_retest\` 模式）**：\n   - 本地 commit 完成后，按仓库 \`/hjerp-devcollab-fix\` 规范执行：推送 \`${task.branchName}\` → 运行 \`npm run mr\` 合入 \`test\`（若遇冲突，基于最新 \`origin/test\` 建 \`merge/${task.branchName}-to-test\` 临时分支智能解冲突后再 \`npm run mr\`，严禁直接 push test 或把 test 反合进开发分支）→ 执行 \`python ai/skills/hjerp-devcollab-fix/scripts/jenkins_build.py\` 等待 \`k8s-test-erp-web\` 构建 SUCCESS；\n   - 构建成功后，对本任务关联的全部 DevCollab 条目（${targetListDesc}）逐一调用 \`log_operation\`（\`kind: "implementation"\`、\`detail\` 为 JSON 对象 \`{ branch, commit, files, jenkins }\`），若为缺陷则接着调用 \`update_defect_state\`（\`action: "submit_retest"\`、\`resolution: "fixed"\`、\`reason\` 写明修复说明与 Jenkins 构建号，**严禁传 \`lockVersion\`**）；\n   - 全部完成后将工作台状态更新为 \`done\`。`;
+    } else {
+      devcollabStep = `\n9. **回写 DevCollab 操作日志（${autoStatus === 'start_only' ? '开发开始已标修复中，复测交由审阅台一键触发' : '仅写日志不改线上状态'}）**：本地 commit 并更新工作台为 \`review\` 后，对本任务关联的全部 DevCollab 条目（${targetListDesc}）调用 \`devcollab\` 的 \`log_operation\`（\`kind: "implementation"\`、\`summary\` 填一句话实现摘要、\`detail\` 必须为 JSON 对象 \`{ branch, commit, files }\`）。**此时不要调用 \`update_defect_state(submit_retest)\` 或 \`update_task_state\` 推进完成状态**，由用户审阅通过后一键发布测试环境并提交复测。`;
+    }
+  }
 
   lines.push(
     ``,
@@ -2617,17 +3144,95 @@ function buildAutoTaskPrompt(task, repoRoot, worktreePath) {
     `2. **阶段进度实时上报**：执行过程中请在以下关键节点调用 \`update_task_status\`（传 \`id: "${task.id}"\`、\`status: "running"\`、\`progressText\`、\`progressPercent\`）向审阅台实时更新进度：\n   - 读取完需求与接口文档并理清方案时：\`progressPercent: 20\`，\`progressText: "已读完需求与接口文档，开始编写代码"\`\n   - 核心代码编写完成准备检查时：\`progressPercent: 55\`，\`progressText: "代码编写完成，开始 ESLint 检查"\`\n   - 进入浏览器自测阶段时：\`progressPercent: 80\`，\`progressText: "ESLint 通过，开始浏览器自测验收"\``,
     docRule,
     `4. 严格按需求/缺陷描述与后端联调文档编写真实接口与业务代码，并完成改动文件的 ESLint 检查。`,
-    `5. 按需求/缺陷验收标准逐条浏览器自测：先提炼「验收清单」（覆盖复现路径修复、必填项空提交拦截与红字消除、字段联动显隐/禁用、数值边界/精度换算、弹窗重开清残留、接口请求路径与发包参数对齐联调文档），使用 Playwright / 浏览器打开目标页面（复用本地测试环境与登录态）逐条实测打钩（✓/✗）；任何一项不通过必须当场修复并复测至全绿（若后端测试环境尚未部署对应接口，需验证前端发包参数无误并在清单中注明）。`,
-    `6. 全部自测通过后，仅在本地执行 \`git -C "${worktreePath}" add\` 与 \`git -C "${worktreePath}" commit\`（Conventional Commits 规范），**严禁执行 git push**。`,
-    `7. **保留隔离目录 \`${worktreePath}\` 供用户多分支并行启动验收（严禁自动执行 \`git worktree remove\`）**；确认 \`git -C "${worktreePath}" status -s\` 完全干净，并关闭自测阶段临时拉起的端口进程。`,
-    `8. 最后调用 MCP 工具 \`update_task_status\`，将任务 id \`${task.id}\` 的状态更新为 \`review\`，保留 \`worktreePath: "${worktreePath}"\`，并在 \`commitSummary\` 中按以下 **Markdown 分组清单格式** 撰写（严禁写成一大段纯文本，方便在审阅台一眼看清每个文件改了什么）：\n   - 首行写明：\`本地 commit: \\\`<hash>\\\`（\\\`${task.branchName}\\\`，共 N 个文件，未 push）\`\n   - 按业务模块/页面用 \`### 1. 模块名（X 个文件）\` 分组，紧跟一行 \`**对应**：一句话说明本模块需求\`\n   - 每文件一条 \`- \\\`相对路径\\\` (+增 -删)：一句话说明改了什么\`（新增写 \`(新增 +N)\`，可按子区块用两空格缩进二级列表归类）\n   - 末尾加 \`### 验收结果\`，逐条列出 ESLint 与浏览器自测项（\`- ✓ TC-01：...\` / \`- ✗ ...\`）\n   若阻塞或失败，更新为 \`failed\` 并写明 \`lastError\`。${devcollabLogStep}`
+    `5. **托管端口浏览器自测**：先提炼「验收清单」（覆盖复现路径修复、必填项空提交拦截与红字消除、字段联动显隐/禁用、数值边界/精度换算、弹窗重开清残留、接口请求路径与发包参数对齐联调文档）；**需要启动前端服务时，必须调用 \`session-worktree_worktree\` 的 \`start_worktree_dev\`（传入 \`worktreePath: "${worktreePath}"\`）由工作台自动分配独立端口托管启动（严禁裸跑 \`npm run dev\` 抢占 8443）**，逐条实测打钩（✓/✗），任何一项不通过当场修复复测至全绿；自测结束后**务必调用 \`stop_worktree_dev\` 关闭本次预览服务**。`,
+    isAutoRetest
+      ? `6. 全部自测通过后，在 \`${worktreePath}\` 执行 \`git add\` 与 \`git commit\`（Conventional Commits 规范），再进入步骤 9 完成 test 合并、Jenkins 构建与复测回传。`
+      : `6. 全部自测通过后，仅在本地执行 \`git -C "${worktreePath}" add\` 与 \`git -C "${worktreePath}" commit\`（Conventional Commits 规范），**严禁执行 git push**。`,
+    `7. **保留隔离目录 \`${worktreePath}\` 供用户多分支并行启动验收（严禁自动执行 \`git worktree remove\`）**；确认 \`git -C "${worktreePath}" status -s\` 完全干净，并确认预览服务已关闭。`,
+    `8. 调用 MCP 工具 \`update_task_status\`，将任务 id \`${task.id}\` 更新为 \`${isAutoRetest ? 'review' : 'review'}\`（完成步骤 9 后再置为 \`done\`），保留 \`worktreePath: "${worktreePath}"\`，并在 \`commitSummary\` 中按 **Markdown 分组清单格式** 撰写：\n   - 首行写明：\`本地 commit: \\\`<hash>\\\`（\\\`${task.branchName}\\\`，共 N 个文件${isAutoRetest ? '' : '，未 push'}）\`\n   - 按业务模块/页面用 \`### 1. 模块名（X 个文件）\` 分组，紧跟一行 \`**对应**：一句话说明本模块需求\`\n   - 每文件一条 \`- \\\`相对路径\\\` (+增 -删)：一句话说明改了什么\`\n   - 末尾加 \`### 验收结果\`，逐条列出 ESLint 与浏览器自测项（\`- ✓ TC-01：...\` / \`- ✗ ...\`）\n   若阻塞或失败，更新为 \`failed\` 并写明 \`lastError\`。${devcollabStep}`
   );
   return lines.join('\n');
+}
+
+function buildPublishRetestPrompt(task, repoRoot, worktreePath) {
+  const dcItems = getTaskDevcollabItems(task);
+  const defectItems = dcItems.filter((x) => x.kind === 'defect' || (!x.kind && task.devcollabKind === 'defect'));
+  const targetDir = worktreePath && fs.existsSync(worktreePath) ? worktreePath : repoRoot;
+  const lines = [
+    `请为已审阅通过的任务执行「合并到 test → Jenkins 测试环境构建 → DevCollab 回传复测」完整发布闭环（严格遵循 \`/hjerp-devcollab-fix\` 规范）：`,
+    ``,
+    `## 任务信息`,
+    `- 工作台任务 ID：\`${task.id}\``,
+    `- 目标分支：\`${task.branchName}\``,
+    `- 执行目录：\`${targetDir}\`（主仓库：\`${repoRoot}\`）`,
+    `- 需求/缺陷说明：${task.title}`,
+  ];
+  if (dcItems.length > 0) {
+    lines.push(`- 关联 DevCollab 条目（共 ${dcItems.length} 项）：`);
+    for (const it of dcItems) {
+      lines.push(`  * [${it.kind === 'defect' ? '缺陷' : '任务'}] ${it.code || it.id}（UUID: ${it.id}）：${it.title || ''}`);
+    }
+  }
+  lines.push(
+    ``,
+    `## 执行步骤`,
+    `1. **校验工作区与分支**：在 \`${targetDir}\` 确认当前分支为 \`${task.branchName}\` 且 \`git status -s\` 干净（如有未提交改动先停止并提示用户）。`,
+    `2. **推送分支并合并到 \`test\`（严禁直接 \`git push origin test\`）**：`,
+    `   - 推送当前分支：\`git -C "${targetDir}" push -u origin ${task.branchName}\`；`,
+    `   - 运行 \`npm run mr\` 将 \`${task.branchName}\` 合并到 \`test\`；`,
+    `   - 若提示与 \`test\` 存在冲突：按 \`/hjerp-devcollab-fix\` 4.2 流程，基于最新 \`origin/test\` 建临时分支 \`merge/${task.branchName}-to-test\`，合并 \`${task.branchName}\` 并智能解冲突（保留双方有效逻辑；仅 \`ai/memory/\` 冲突可用 \`node ai/scripts/memory_merge_resolve.js\`），校验通过后推送临时分支并走 \`npm run mr\` 合入 \`test\`，最后切回 \`${task.branchName}\`（严禁把 \`test\` 反合进原分支）。`,
+    `3. **触发并轮询 Jenkins 构建**：运行 \`python ai/skills/hjerp-devcollab-fix/scripts/jenkins_build.py\`（或通过 \`npm run mr\` 自动触发），等待 \`k8s-test-erp-web\` 构建完成并记录构建号与 \`SUCCESS\` 结果。`,
+    defectItems.length > 0
+      ? `4. **回传 DevCollab 日志并提交复测**：对上述全部 ${defectItems.length} 个关联缺陷逐一执行：\n   - 调用 \`devcollab\` 的 \`log_operation\`（\`kind: "implementation"\`、\`defectId: "<UUID>"\`、\`summary\`、\`detail\` 为 JSON 对象含 \`branch / commits / files / jenkins\`）；\n   - 调用 \`devcollab\` 的 \`update_defect_state\`（\`defectId: "<UUID>"\`、\`action: "submit_retest"\`、\`resolution: "fixed"\`、\`reason\` 写明修复说明、部署分支与 Jenkins 构建号；**严禁传 \`lockVersion\`**）。`
+      : dcItems.length > 0
+        ? `4. **回传 DevCollab 日志**：对关联条目调用 \`devcollab\` 的 \`log_operation\`（\`kind: "implementation"\`、\`detail\` 含 \`branch / commits / jenkins\`）。`
+        : `4. **跳过 DevCollab 回传**：本任务未绑定 DevCollab 条目。`,
+    `5. **更新工作台状态**：调用 \`session-worktree_worktree\` 的 \`update_task_status\` 将任务 \`${task.id}\` 置为 \`done\`，并在 \`progressText\` 记录合并与 Jenkins 构建号。`
+  );
+  return lines.join('\n');
+}
+
+function publishAndRetestTool(args = {}) {
+  const state = loadState();
+  const task = state.tasks.find(
+    (t) => (args.id && t.id === args.id) || (args.branchName && t.branchName === args.branchName)
+  );
+  if (!task) throw new Error('未找到对应任务');
+  if (!String(task.branchName || '').trim()) {
+    throw new Error('该任务未配置分支名，无法发布到 test');
+  }
+  const repoRoot = resolveRepoRoot(args.repoPath || task.repoPath);
+  if (!repoRoot) throw new Error('未找到有效的 Git 仓库路径');
+  const wtPath = task.worktreePath && fs.existsSync(task.worktreePath) ? task.worktreePath : '';
+  const checkDir = wtPath || repoRoot;
+  const st = runGit(['status', '--porcelain'], checkDir, 4000);
+  const dirtyFiles = st.ok && st.stdout.trim() ? st.stdout.split(/\r?\n/).filter(Boolean) : [];
+  if (dirtyFiles.length > 0 && !args.allowDirty) {
+    return {
+      ok: false,
+      dirtyCount: dirtyFiles.length,
+      dirtyFiles: dirtyFiles.slice(0, 20),
+      message: `目录 ${checkDir} 存在 ${dirtyFiles.length} 个未提交改动，请先提交或清理后再发布到 test。`,
+    };
+  }
+  const prompt = buildPublishRetestPrompt(task, repoRoot, wtPath);
+  return {
+    ok: true,
+    taskId: task.id,
+    branchName: task.branchName,
+    repoRoot,
+    worktreePath: wtPath,
+    devcollabItems: getTaskDevcollabItems(task),
+    prompt,
+    message: `已生成 ${task.branchName} 的「合并 test + Jenkins 构建 + DevCollab 复测」交付指令。`,
+  };
 }
 
 async function dispatchTask(args) {
   const cfg = loadConfig();
   const maxConcurrency = Math.min(5, Math.max(1, Number.parseInt(cfg.maxConcurrency, 10) || 2));
+  // 派发前自动回收僵尸/超时 running 任务，避免并发槽被永久占满
+  await reconcileRunningTasks();
   const state = loadState();
   const task = state.tasks.find(
     (t) => (args.id && t.id === args.id) || (args.branchName && t.branchName === args.branchName)
@@ -2660,8 +3265,10 @@ async function dispatchTask(args) {
       taskId: task.id,
     });
     wtPath = created.worktreePath;
+    // 确保 node_modules 硬链克隆尽量就绪，减少后台 AI 启动即跑 eslint/dev 撞空目录
+    await prepareWorktreeEnv(repoRoot, wtPath, { maxWaitMs: 15000 });
   } else {
-    await prepareWorktreeEnv(repoRoot, wtPath, { maxWaitMs: 2500 });
+    await prepareWorktreeEnv(repoRoot, wtPath, { maxWaitMs: 15000 });
   }
 
   // 历史 Bug 新建分支时，自动无损回写到本地 Excel 表格（去重、锁文件安全跳过不阻断开发）
@@ -2679,7 +3286,7 @@ async function dispatchTask(args) {
     }
   }
 
-  const prompt = buildAutoTaskPrompt(task, repoRoot, wtPath);
+  const prompt = buildAutoTaskPrompt(task, repoRoot, wtPath, cfg);
 
   // Try creating a background Antigravity conversation directly via ConversationService
   let conversationId = '';
@@ -2737,9 +3344,11 @@ async function dispatchTask(args) {
     });
   }
 
-  const s2 = loadState();
-  s2.lastRunAt = new Date().toISOString();
-  saveState(s2);
+  withStateLock(() => {
+    const s2 = loadState();
+    s2.lastRunAt = new Date().toISOString();
+    saveState(s2);
+  });
 
   return {
     taskId: task.id,
@@ -2757,9 +3366,9 @@ async function dispatchTask(args) {
   };
 }
 
-function getDashboardState(args = {}) {
+async function getDashboardState(args = {}) {
   const config = loadConfig();
-  const state = loadState();
+  await reconcileRunningTasks();
   const repoRoot = resolveRepoRoot(args.repoPath);
   if (repoRoot) recordRecentRepo(repoRoot);
   const devMap = syncDevServersState();
@@ -2804,6 +3413,7 @@ function getDashboardState(args = {}) {
     repoRoot,
     baseRef: baseRef || config.baseBranch,
     config,
+    patrolPrompt: buildPatrolPrompt(config),
     recentRepos: freshState.recentRepos,
     worktrees: enrichedWorktrees,
     tasks: enrichedTasks,
@@ -3060,12 +3670,26 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: 'publish_and_retest',
+    title: '合并 test 并构建提交复测',
+    description: '校验已审阅任务分支工作区干净，生成「推送 → npm run mr 合入 test（含智能解冲突）→ Jenkins 构建 → DevCollab 回传日志并 submit_retest」的标准化闭环执行指令。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: '队列任务 ID' },
+        branchName: { type: 'string', description: '分支名称' },
+        repoPath: { type: 'string', description: '可选：仓库路径' },
+        allowDirty: { type: 'boolean', description: '是否允许未提交改动（默认 false）' },
+      },
+    },
+  },
 ];
 
 async function handleToolCall(name, args = {}) {
   switch (name) {
     case 'open_worktree_panel': {
-      const data = getDashboardState({ ...args, mode: 'panel' });
+      const data = await getDashboardState({ ...args, mode: 'panel' });
       return {
         content: [
           {
@@ -3077,7 +3701,7 @@ async function handleToolCall(name, args = {}) {
       };
     }
     case 'open_branch_prompt': {
-      const data = getDashboardState({ ...args, mode: 'create_branch', initialTab: 'workspace' });
+      const data = await getDashboardState({ ...args, mode: 'create_branch', initialTab: 'workspace' });
       return {
         content: [
           {
@@ -3089,7 +3713,7 @@ async function handleToolCall(name, args = {}) {
       };
     }
     case 'get_dashboard_state': {
-      const data = getDashboardState(args);
+      const data = await getDashboardState(args);
       return {
         content: [{ type: 'text', text: JSON.stringify(data) }],
         structuredContent: data,
@@ -3153,26 +3777,41 @@ async function handleToolCall(name, args = {}) {
       let pendingRelay = null;
       if (prevStatus === 'running' && ['review', 'done', 'failed'].includes(task.status)) {
         try {
+          await reconcileRunningTasks();
           const cfg = loadConfig();
           const maxConcurrency = Math.min(5, Math.max(1, Number.parseInt(cfg.maxConcurrency, 10) || 2));
           const curState = loadState();
           const runningCount = curState.tasks.filter((t) => t.status === 'running').length;
           if (runningCount < maxConcurrency) {
-            const nextPending = [...curState.tasks]
+            // 严禁偷跑待人工确认的 DevCollab 独立项，且必须具备有效分支名与准入条件；单条异常继续尝试后续候选
+            const candidates = [...curState.tasks]
               .reverse()
-              .find((t) => t.status === 'pending' && t.id !== task.id && String(t.apiDocUrl || '').trim());
-            if (nextPending) {
-              const res = await dispatchTask({ id: nextPending.id, repoPath: nextPending.repoPath });
-              if (!res.queued && res.dispatchMode === 'conversation_started') {
-                autoDispatched = nextPending.branchName || nextPending.id;
-              } else if (!res.queued && res.requiresConversationStart) {
-                pendingRelay = {
-                  taskId: res.taskId,
-                  branchName: res.branchName,
-                  title: res.title,
-                  worktreePath: res.worktreePath,
-                  prompt: res.prompt,
-                };
+              .filter(
+                (t) =>
+                  t.status === 'pending' &&
+                  t.id !== task.id &&
+                  t.source !== 'devcollab' &&
+                  Boolean(String(t.branchName || '').trim()) &&
+                  (Boolean(String(t.apiDocUrl || '').trim()) || Boolean(t.frontendOnly))
+              );
+            for (const nextPending of candidates) {
+              try {
+                const res = await dispatchTask({ id: nextPending.id, repoPath: nextPending.repoPath });
+                if (!res.queued && res.dispatchMode === 'conversation_started') {
+                  autoDispatched = nextPending.branchName || nextPending.id;
+                  break;
+                } else if (!res.queued && res.requiresConversationStart) {
+                  pendingRelay = {
+                    taskId: res.taskId,
+                    branchName: res.branchName,
+                    title: res.title,
+                    worktreePath: res.worktreePath,
+                    prompt: res.prompt,
+                  };
+                  break;
+                }
+              } catch {
+                // 单条候选异常跳过，继续尝试下一条合法任务
               }
             }
           }
@@ -3229,6 +3868,13 @@ async function handleToolCall(name, args = {}) {
     }
     case 'append_sheet_row': {
       const res = appendSheetRowTool(args);
+      return {
+        content: [{ type: 'text', text: res.message }],
+        structuredContent: res,
+      };
+    }
+    case 'publish_and_retest': {
+      const res = publishAndRetestTool(args);
       return {
         content: [{ type: 'text', text: res.message }],
         structuredContent: res,

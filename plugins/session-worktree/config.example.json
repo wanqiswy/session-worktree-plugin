@@ -17,6 +17,9 @@
   "defaultRepoPath": "",
   "devcollabEnabled": true,
   "autoWriteBackSheet": true,
+  "devcollabAutoStatus": "start_only",
+  "runningTimeoutMinutes": 90,
+  "excludedSheetPattern": "",
   "devcollabProjectRepoMap": {},
   "repoMap": {
     "ERP": "",

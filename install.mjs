@@ -109,7 +109,7 @@ async function main() {
   }
 
   console.log('============================================================');
-  console.log('  AI 需求自动巡检台 (session-worktree v2.2.0) 一键安装/升级向导');
+  console.log('  AI 需求自动巡检台 (session-worktree v2.3.0) 一键安装/升级向导');
   console.log('============================================================');
   console.log(`目标 Antigravity 配置目录: ${configRoot}\n`);
 
@@ -203,16 +203,25 @@ async function main() {
   };
   if (erpRepo && !Object.values(devcollabProjectRepoMap).includes(erpRepo)) devcollabProjectRepoMap['ERP'] = erpRepo;
   if (wmsRepo) devcollabProjectRepoMap['WMS'] = wmsRepo;
+  if (pdaRepo) devcollabProjectRepoMap['PDA'] = pdaRepo;
+
+  const prevSheetUrls = Array.isArray(existingConfig.sheetUrls) ? existingConfig.sheetUrls.filter(Boolean) : [];
+  const mergedSheetUrls =
+    !opts.sheet && prevSheetUrls.length > 1
+      ? prevSheetUrls
+      : (sheetUrl ? [sheetUrl] : prevSheetUrls);
 
   const mergedCfg = {
     ...templateCfg,
     ...(hasExistingConfig && !opts.overwriteConfig ? existingConfig : {}),
     branchPrefix: branchPrefix || templateCfg.branchPrefix,
     defaultRepoPath: erpRepo || wmsRepo || pdaRepo || existingConfig.defaultRepoPath || '',
-    sheetUrl: sheetUrl || '',
-    sheetUrls: sheetUrl ? [sheetUrl] : (Array.isArray(existingConfig.sheetUrls) ? existingConfig.sheetUrls : []),
+    sheetUrl: mergedSheetUrls[0] || sheetUrl || '',
+    sheetUrls: mergedSheetUrls,
     devcollabEnabled: existingConfig.devcollabEnabled !== undefined ? existingConfig.devcollabEnabled : true,
     autoWriteBackSheet: existingConfig.autoWriteBackSheet !== undefined ? existingConfig.autoWriteBackSheet : true,
+    devcollabAutoStatus: existingConfig.devcollabAutoStatus || templateCfg.devcollabAutoStatus || 'start_only',
+    runningTimeoutMinutes: existingConfig.runningTimeoutMinutes || templateCfg.runningTimeoutMinutes || 90,
     devcollabProjectRepoMap,
     repoMap: {
       ...(templateCfg.repoMap || {}),

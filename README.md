@@ -1,33 +1,31 @@
-# AI 需求自动巡检台（Antigravity 自动化插件安装包 v2.2.0）
+# AI 需求自动巡检台（Antigravity 自动化插件安装包 v2.3.0）
 
-本安装包整合了 **「AI 需求自动巡检台」主插件（`session-worktree` v2.2.0）** 与 **定时巡检任务（`session-worktree-auto-runner` Sidecar）**，零第三方 npm 依赖，解压即可一键安装或无损覆盖升级。
+本安装包整合了 **「AI 需求自动巡检台」主插件（`session-worktree` v2.3.0）** 与 **定时巡检任务（`session-worktree-auto-runner` Sidecar）**，零第三方 npm 依赖，支持在线一行命令更新或离线解压无损覆盖升级。
 
-## v2.2.0 更新亮点
+## v2.3.0 更新说明
 
-1. **接入 DevCollab 双源巡检（表格 + DevCollab 融合）**：
-   - 支持同步你在 DevCollab 名下的活跃任务与缺陷（自动跳过 `retest` 待复测缺陷），并与本地/线上排期表自动去重合并。
-   - **优先复用原需求分支**：自动通过表格全量未标色分支字典、文档链接、需求/缺陷语义及本地近期 commit 精准定位原需求分支，直接在原分支上改，绝不乱建野分支。
-2. **历史 Bug 自动建分支 + 无损回写本地 Excel 表格**：
-   - 非当前未上线需求引发的历史 Bug，按 `<分支前缀>V<禅道ID>`（无禅道 ID 时回退 `<分支前缀><DevCollab编号>`）建分支，并在派发时自动无损追加一行到本地 `.xlsx` 对应工作表末尾。
-   - 纯原生 OOXML 增量插入，**100% 保留原有已上线标色、样式与超链接**，自动按分支名去重；若本地 Excel 正打开占用文件，安全提示跳过绝不损表（关闭表格后可在面板点「回写表格」补写）。
-3. **审阅台 UI 与闭环升级**：
-   - 新增 **「同步 DevCollab」**、**「立即双源巡检」**、任务卡片 **「编辑」**（随时改分支名 / 补录后端联调文档 / 标记历史 Bug）与 **「回写表格」** 按钮。
-   - 关联 DevCollab 的任务本地 `git commit` 进入 `review` 后，自动调用 `log_operation` 回写实现摘要与改动文件（不擅自修改线上任务状态、不自动 push）。
+### 1. 打通「审阅 → 合并 test → Jenkins 构建 → DevCollab 自动复测」完整闭环
+- 新增 MCP 工具 `publish_and_retest` 与审阅台卡片 **「🚀 发布 test & 复测」** 按钮：审阅通过后一键串联「校验干净 → 推送分支 → `npm run mr` 合入 `test`（遇冲突自动基于 `origin/test` 建临时分支智能解冲突）→ Jenkins 构建轮询 → 全量关联缺陷回传 `log_operation` + `update_defect_state(submit_retest)`」。
+- 新增 **DevCollab 缺陷状态自动流转策略（`devcollabAutoStatus`）** 配置：支持 `start_only`（默认，开始修缺陷自动标修复中、审阅后一键提交复测）、`auto_retest`（全自动发布并提交复测）、`log_only`（仅写日志）。
 
-## 包含内容
+### 2. 队列稳定性与并发数据安全全面加固
+- **同分支多缺陷无损合并**：新增 `devcollabItems[]` 数组字段，同一原需求分支挂多个 DevCollab 缺陷时不再互相覆盖，卡片完整展示全部缺陷徽章，发布复测时一次性逐条回传。
+- **自动接力逻辑修复**：严格过滤 `source !== 'devcollab'` 与非空 `branchName`，杜绝偷跑待确认 DevCollab 待办或单条异常卡死整条队列。
+- **僵尸 `running` 任务自动回收**：新增 `reconcileRunningTasks()`，支持会话存活探测 + 可配超时回收（默认 90 分钟自动释放并发槽）。
+- **`state.json` 并发锁与原子写盘**：新增跨进程文件锁 + 临时文件原子替换；遇损坏 JSON 自动备份为 `.corrupt` 不再静默清空队列。
 
-```text
-session-worktree-plugin/
-├── install-windows.bat                          # Windows 双击一键安装/覆盖升级
-├── install-macos-linux.sh                       # macOS / Linux 一键安装/覆盖升级
-├── install.mjs                                  # 跨平台零依赖安装向导（自动保留既有 config.json）
-├── plugins/session-worktree/                    # 主插件（MCP App 审阅台 + 零依赖 Excel 读写器 + Skill）
-└── sidecars/session-worktree-auto-runner/       # 工作日 00:00 / 12:00 双源定时巡检配置
-```
+### 3. Worktree 分支同步、托管自测与 Excel 边界修复
+- **复用远端已有分支不丢代码**：挂载 Worktree 前先 `git fetch` 同步目标分支，本地无但远端已有时自动 `--track` 检出，本地落后时安全 `--ff-only` 对齐。
+- **消除依赖克隆竞态 & 统一托管端口**：派发等待 `node_modules` 硬链预算提升至 15 秒；后台自测统一要求使用 `start_worktree_dev` / `stop_worktree_dev` 托管端口，避免抢占 8443 或遗留孤儿进程。
+- **Excel 解析与无损回写精准化**：标色判定收紧为「行级标色或核心列（分支名称/需求说明/上线时间）标色」，备注列标黄不再误判已上线；回写改为按「最后非空有效行 + 1」插入，跳过表尾空样式行并支持写入 `是否纯前端` 列。
+
+### 4. 单一事实源、多仓库权限自动同步与 UI 补齐
+- 巡检指令收口到服务端唯一模板 `buildPatrolPrompt()`，`save_config` 时自动同步更新 `sidecar.json` 的 Cron、巡检指令、多仓库 `workspace_uris` 与全部 `access_grants`（含 `update_defect_state` / `remark_defect` / `npm` / `python`），修复单表 `sheetUrl` 覆写多表 `sheetUrls` 的问题。
+- 设置页补齐 ERP/WMS/PDA 多仓库路径、多表格路径、状态流转策略与超时回收配置；新增/编辑弹窗补齐「纯前端」复选框与「所属仓库」字段；粘贴导入支持解析「是否纯前端」列。
 
 ## 一行命令在线安装 / 更新（推荐）
 
-无需手动下载解压，自动拉取最新 Release 并保留已有 `config.json` 个人配置：
+无需手动下载解压，自动拉取最新 Release 并**无损保留**已有 `config.json` 个人配置：
 
 ### Windows (PowerShell)
 ```powershell
@@ -42,36 +40,16 @@ curl -fsSL https://raw.githubusercontent.com/wanqiswy/session-worktree-plugin/ma
 ## 离线压缩包安装 / 覆盖升级
 
 ### Windows
-1. 解压压缩包到任意文件夹。
-2. 双击运行 **`install-windows.bat`**（或在终端执行 `node install.mjs`）。
-3. **已有老版本直接升级**：所有提示直接一路回车即可，脚本会**自动保留你原有的 `config.json` 个人配置**并无损合并新字段（`devcollabEnabled` / `autoWriteBackSheet` / `devcollabProjectRepoMap`）。
+1. 解压压缩包到任意文件夹，双击运行 **`install-windows.bat`**（或执行 `node install.mjs`）。
+2. 老版本升级一路回车即可，自动保留原有 `config.json` 个人配置并无损合并新字段。
 
 ### macOS / Linux
 ```bash
 bash install-macos-linux.sh
 ```
 
-## 启用 DevCollab MCP（可选，推荐）
-
-如需使用 DevCollab 双源同步与操作日志回写，请先在 `~/.gemini/config/mcp_config.json` 的 `mcpServers` 中加入（将 Token 替换为你个人在 DevCollab 平台申请的令牌）：
-
-```json
-"devcollab": {
-  "serverUrl": "https://<your-devcollab-host>/mcp",
-  "headers": {
-    "Authorization": "Bearer <你的个人DevCollab_Token>"
-  }
-}
-```
-
 ## 升级后生效步骤
 
-1. 在 Antigravity 侧边栏 **Plugins > Installed > MCP Servers** 中重启 `session-worktree_worktree`（或重启/新开对话）。
-2. 打开 **「AI 需求自动巡检台 -> 巡检与设置」**，确认 **启用 DevCollab 双源同步** 与 **历史 Bug 自动回写本地表格** 开关状态。
-3. 定时巡检可在 **Automations** 面板查看或点击 **Run Now** 立即试跑。
-
-## 前置环境要求
-
-- **Node.js >= 18**（全零外部依赖）
-- **Git**（需已配置好目标仓库的拉取权限）
-- **飞书 MCP / DevCollab MCP（按需配置）**：本安装包不包含任何个人密钥或个人路径
+1. 在 Antigravity 的 **MCP Servers** 面板重启 `session-worktree_worktree`（或重启客户端 / 新开对话）。
+2. 打开 **「AI 需求自动巡检台 -> 巡检与设置」**，核对 ERP / WMS / PDA 多仓库路径与 **DevCollab 缺陷状态自动流转策略**，点击 **保存配置** 即可自动同步定时巡检权限。
+3. 如需启用 `🚀 发布 test & 复测`，请确认已在项目根目录配置 `.jenkins.local.json` 及在 Antigravity 刷新最新 `devcollab` MCP。

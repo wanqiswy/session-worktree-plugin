@@ -318,6 +318,7 @@ function normalizeHeaderKey(headerText) {
   if (!h) return '';
   if (h.includes('分支名称') || h.includes('分支名') || h === 'branch' || h === 'branchname') return 'branchName';
   if (h.includes('是否需要自动化开发') || h.includes('自动化开发')) return 'aiFlag';
+  if (h.includes('是否纯前端') || h.includes('纯前端') || h === 'frontendonly') return 'frontendOnly';
   if (h.includes('后端联调') || h.includes('联调文档') || h.includes('接口文档') || h === 'apidocurl') return 'apiDocUrl';
   if (h.includes('需求文档') || h === 'docurl') return 'docUrl';
   if (h.includes('禅道') || h === 'zentaourl') return 'zentaoUrl';
@@ -402,10 +403,11 @@ export function appendRowToXlsx(xlsxPath, rowData) {
   const sheetEntry = entryMap.get(targetSheet.sheetPath);
   const sheetXml = inflateEntryText(sheetEntry);
 
-  // Locate header row, maxRowIndex, and check duplicate branchName
+  // Locate header row, lastNonEmptyRow, and check duplicate branchName
   let headerRowIdx = -1;
   let colMap = {};
   let maxRowIndex = 0;
+  let lastNonEmptyRowIndex = 0;
   let duplicateRowIndex = -1;
   let seenRowCount = 0;
 
@@ -418,6 +420,7 @@ export function appendRowToXlsx(xlsxPath, rowData) {
     seenRowCount++;
 
     const cellsByCol = new Map();
+    let hasAnyText = false;
     const cellRe = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g;
     let cm;
     while ((cm = cellRe.exec(rm[2])) !== null) {
@@ -427,7 +430,11 @@ export function appendRowToXlsx(xlsxPath, rowData) {
       if (!colMatch) continue;
       const colIdx = colLettersToIndex(colMatch[1]);
       const text = readCellText(cAttrs, cm[2] || '', sharedStrings);
+      if (text) hasAnyText = true;
       cellsByCol.set(colIdx, text);
+    }
+    if (hasAnyText && rIdx > lastNonEmptyRowIndex) {
+      lastNonEmptyRowIndex = rIdx;
     }
 
     if (headerRowIdx < 0 && seenRowCount <= 5) {
@@ -467,7 +474,11 @@ export function appendRowToXlsx(xlsxPath, rowData) {
     };
   }
 
-  const newRowIndex = Math.max(maxRowIndex, headerRowIdx) + 1;
+  const newRowIndex = Math.max(lastNonEmptyRowIndex, headerRowIdx) + 1;
+  const frontendOnlyStr =
+    typeof rowData.frontendOnly === 'boolean'
+      ? (rowData.frontendOnly ? '是' : '')
+      : String(rowData.frontendOnly || '').trim();
   const fieldValues = {
     branchName,
     title: String(rowData.title || '').trim(),
@@ -475,6 +486,7 @@ export function appendRowToXlsx(xlsxPath, rowData) {
     docUrl: String(rowData.docUrl || '').trim(),
     apiDocUrl: String(rowData.apiDocUrl || '').trim(),
     aiFlag: String(rowData.aiFlag ?? '').trim(),
+    frontendOnly: frontendOnlyStr,
     remark: String(rowData.remark || '').trim(),
   };
 
@@ -502,7 +514,24 @@ export function appendRowToXlsx(xlsxPath, rowData) {
     return { ok: false, appended: false, message: `工作表「${targetSheet.name}」缺少 </sheetData> 节点` };
   }
 
-  let updatedSheetXml = sheetXml.slice(0, closeTagIdx) + newRowXml + sheetXml.slice(closeTagIdx);
+  // 若目标行号后存在末尾带格式的空白行，原地替换该空行或在顺序位置插入，避免 OOXML 行号乱序
+  let updatedSheetXml;
+  const existingEmptyRowRe = new RegExp(`<row\\b[^>]*\\br="${newRowIndex}"[^>]*>(?:[\\s\\S]*?<\\/row>)?|<row\\b[^>]*\\br="${newRowIndex}"[^>]*\\/>`);
+  if (existingEmptyRowRe.test(sheetXml)) {
+    updatedSheetXml = sheetXml.replace(existingEmptyRowRe, newRowXml);
+  } else {
+    const nextRowRe = /<row\b([^>]*)>/g;
+    let insertPos = closeTagIdx;
+    let nrm;
+    while ((nrm = nextRowRe.exec(sheetXml)) !== null) {
+      const nr = Number(parseAttributes(nrm[1]).r || 0);
+      if (nr > newRowIndex) {
+        insertPos = nrm.index;
+        break;
+      }
+    }
+    updatedSheetXml = sheetXml.slice(0, insertPos) + newRowXml + sheetXml.slice(insertPos);
+  }
 
   // Update <dimension ref="A1:I165"/> if present
   updatedSheetXml = updatedSheetXml.replace(
