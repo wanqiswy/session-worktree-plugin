@@ -2,18 +2,27 @@ import { execFile, execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs, { constants as fsConstants, promises as fsp } from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import { appendRowToXlsx } from '../scripts/append-sheet-xlsx.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
+const PLUGIN_MANIFEST_PATH = path.join(PLUGIN_ROOT, 'plugin.json');
+const CONFIG_ROOT_DIR = path.resolve(PLUGIN_ROOT, '..', '..');
 const CONFIG_PATH = path.join(PLUGIN_ROOT, 'config.json');
 const SIDECAR_PATH = path.resolve(PLUGIN_ROOT, '..', '..', 'sidecars', 'session-worktree-auto-runner', 'sidecar.json');
 const UI_HTML_PATH = path.join(PLUGIN_ROOT, 'ui', 'app.html');
 const NO_OPEN_PRELOAD_PATH = path.join(PLUGIN_ROOT, 'scripts', 'no-open-preload.cjs');
 const APP_URI = 'ui://session-worktree/app.html';
+const UPDATE_REPO = 'wanqiswy/session-worktree-plugin';
+const UPDATE_ASSET_NAME = 'session-worktree-plugin.zip';
+const UPDATE_CACHE_TTL_MS = 30 * 60 * 1000;
+let pluginUpdateCache = null;
+let pluginUpdatingLock = false;
 
 function parseArgs(argv) {
   const out = {};
@@ -3094,7 +3103,7 @@ async function reconcileRunningTasks() {
       continue;
     }
 
-    if (t.conversationId && silentMs >= 180000) {
+    if (t.conversationId && !String(t.conversationId).startsWith('local-') && silentMs >= 180000) {
       const probe = await probeConversationAlive(t.conversationId);
       if (probe && probe.alive === false) {
         toFail.push({
@@ -3252,7 +3261,292 @@ function buildPublishRetestPrompt(task, repoRoot, worktreePath) {
   return lines.join('\n');
 }
 
-function publishAndRetestTool(args = {}) {
+async function createBackgroundConversation(title, prompt, tags = ['session-worktree-auto']) {
+  const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  const projectId = process.env.ANTIGRAVITY_PROJECT_ID;
+  if (!lsAddr || !csrf) {
+    return { conversationId: '', dispatchMode: 'prompt_only' };
+  }
+  try {
+    const payload = {
+      title: String(title || '').slice(0, 80),
+      tags,
+      prompt: [{ text: prompt }],
+    };
+    if (projectId) payload.projectId = projectId;
+
+    const resp = await fetch(`http://${lsAddr}/product.v1.ConversationService/CreateConversation`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-antigravity-csrf-token': csrf,
+      },
+      body: JSON.stringify(payload),
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      const conversationId = data?.conversation?.id || '';
+      if (conversationId) {
+        return { conversationId, dispatchMode: 'conversation_started' };
+      }
+    }
+  } catch {
+    // Fallback to prompt_only
+  }
+  return { conversationId: '', dispatchMode: 'prompt_only' };
+}
+
+const ACTIVE_PUBLISH_TASKS = new Set();
+
+function runCmdAsync(cmd, args, cwd, timeoutMs = 120000) {
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const child = spawn(cmd, args, {
+      cwd,
+      windowsHide: true,
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+    });
+    const timer = timeoutMs > 0
+      ? setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try { child.kill(); } catch {}
+          resolve({ ok: false, code: -1, stdout, stderr: `${stderr}\n命令执行超时 (${Math.round(timeoutMs / 1000)}s)` });
+        }
+      }, timeoutMs)
+      : null;
+
+    child.stdout?.on('data', (chunk) => { stdout += chunk.toString('utf8'); });
+    child.stderr?.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve({ ok: false, code: -1, stdout, stderr: err?.message || String(err) });
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve({ ok: code === 0, code: code ?? -1, stdout, stderr });
+    });
+  });
+}
+
+function resolveGlabBin() {
+  if (process.platform === 'win32') {
+    const homeBin = path.join(process.env.USERPROFILE || '', '.glab-bin', 'glab.exe');
+    if (fs.existsSync(homeBin)) return homeBin;
+  }
+  return 'glab';
+}
+
+async function resolvePythonBin(cwd) {
+  for (const bin of process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python']) {
+    const res = await runCmdAsync(bin, ['--version'], cwd, 5000);
+    if (res.ok) return bin;
+  }
+  return '';
+}
+
+async function mergeMrWithRetry(glabBin, mrIid, cwd) {
+  const tryOnce = async () => {
+    let res = await runCmdAsync(glabBin, ['mr', 'merge', String(mrIid), '--yes', '--auto-merge=false'], cwd, 30000);
+    let out = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
+    if (res.ok) return { ok: true, out, isConflict: false };
+    if (/unknown flag|bad flag/i.test(out)) {
+      res = await runCmdAsync(glabBin, ['mr', 'merge', String(mrIid), '--yes'], cwd, 30000);
+      out = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
+      if (res.ok) return { ok: true, out, isConflict: false };
+    }
+    const isConflict = /conflict|cannot be merged due to conflict|resolve the conflict/i.test(out);
+    const isRetryable = /\b(422|405|406)\b|branch cannot be merged|checking|unchecked|not mergeable yet/i.test(out);
+    return { ok: false, out, isConflict, isRetryable };
+  };
+
+  let delay = 1500;
+  let last = { ok: false, out: '', isConflict: false };
+  for (let i = 0; i < 7; i += 1) {
+    await new Promise((r) => setTimeout(r, delay));
+    last = await tryOnce();
+    if (last.ok || last.isConflict || !last.isRetryable) {
+      return last;
+    }
+    // 探测 GitLab MR 详情确认是否真冲突
+    const detail = await runCmdAsync(glabBin, ['api', `projects/:id/merge_requests/${mrIid}`], cwd, 15000);
+    if (detail.ok) {
+      try {
+        const info = JSON.parse(detail.stdout);
+        if (info.has_conflicts === true || info.detailed_merge_status === 'conflict') {
+          return { ok: false, out: 'GitLab 检测到合并冲突 (has_conflicts: true)', isConflict: true };
+        }
+      } catch {}
+    }
+    delay = Math.min(Math.round(delay * 1.6), 8000);
+  }
+  return last;
+}
+
+async function runDirectPublishPipeline(task, repoRoot, wtPath) {
+  const targetDir = wtPath && fs.existsSync(wtPath) ? wtPath : repoRoot;
+  const branch = String(task.branchName || '').trim();
+  const glabBin = resolveGlabBin();
+
+  const stepProgress = (percent, text) => {
+    try {
+      updateTaskStatus({
+        id: task.id,
+        status: 'running',
+        worktreePath: wtPath || task.worktreePath,
+        conversationId: `local-publish-${task.id}`,
+        progressPercent: percent,
+        progressText: text,
+        lastError: '',
+      });
+    } catch {}
+  };
+
+  try {
+    // 1. 推送分支到远端
+    stepProgress(15, `正在推送分支 ${branch} 到 origin...`);
+    const pushRes = await runCmdAsync('git', ['push', '-u', 'origin', branch], targetDir, 60000);
+    if (!pushRes.ok) {
+      throw new Error(`推送分支失败：${(pushRes.stderr || pushRes.stdout || '').trim().slice(0, 300)}`);
+    }
+
+    // 2. 拉取最新 origin/test 判断增量并创建/合并 MR
+    stepProgress(35, `已推送 ${branch}，正在检查与 test 的差异并创建 MR...`);
+    await runCmdAsync('git', ['fetch', 'origin', 'test'], targetDir, 30000);
+    const aheadRes = await runCmdAsync('git', ['rev-list', '--count', `origin/test..${branch}`], targetDir, 10000);
+    const aheadCount = aheadRes.ok ? Number.parseInt(aheadRes.stdout.trim(), 10) : 1;
+
+    let mrNote = '已合并到 test';
+    if (aheadCount === 0) {
+      mrNote = 'test 已包含该分支代码（跳过重复 MR）';
+    } else {
+      const commitSubjRes = await runCmdAsync('git', ['log', '-1', '--format=%s', branch], targetDir, 10000);
+      const mrTitle = ((commitSubjRes.ok && commitSubjRes.stdout.trim()) || task.title || `feat: merge ${branch}`).slice(0, 240);
+      const createRes = await runCmdAsync(
+        glabBin,
+        ['mr', 'create', '--source-branch', branch, '--target-branch', 'test', '--title', mrTitle, '--yes'],
+        targetDir,
+        30000
+      );
+      const createOut = `${createRes.stdout || ''}\n${createRes.stderr || ''}`.trim();
+      let mrIid = '';
+      let mrUrl = '';
+
+      if (createRes.ok) {
+        mrUrl = (createOut.match(/https?:\/\/[^\s]+/) || [])[0] || '';
+        mrIid = (createOut.match(/\/merge_requests\/(\d+)/) || [])[1] || '';
+      } else if (/already exists/i.test(createOut)) {
+        mrIid = (createOut.match(/!(\d+)/) || createOut.match(/\/merge_requests\/(\d+)/) || [])[1] || '';
+        mrUrl = (createOut.match(/https?:\/\/[^\s]+/) || [])[0] || '';
+      } else {
+        throw new Error(`创建 MR 到 test 失败：${createOut.slice(0, 300)}`);
+      }
+
+      if (!mrIid) {
+        throw new Error(`创建 MR 成功但未能解析 MR 编号：${createOut.slice(0, 300)}`);
+      }
+
+      stepProgress(50, `已创建 MR !${mrIid}，正在等待 GitLab 自动合入 test...`);
+      const mergeRes = await mergeMrWithRetry(glabBin, mrIid, targetDir);
+      if (!mergeRes.ok) {
+        if (mergeRes.isConflict) {
+          throw new Error(
+            `与 test 存在代码冲突（MR !${mrIid}${mrUrl ? ` ${mrUrl}` : ''}），请在对话中执行 /hjerp-devcollab-fix 4.2 建临时分支 merge/${branch}-to-test 解冲突后合并。`
+          );
+        }
+        throw new Error(`自动合并 MR !${mrIid} 失败：${mergeRes.out.slice(0, 300)}`);
+      }
+      mrNote = `MR !${mrIid} 已合入 test`;
+    }
+
+    // 3. 触发并轮询 Jenkins 测试环境构建
+    let jenkinsNote = '';
+    const jenkinsScript = path.join(repoRoot, 'ai', 'skills', 'hjerp-devcollab-fix', 'scripts', 'jenkins_build.py');
+    const jenkinsCfg = path.join(repoRoot, '.jenkins.local.json');
+    if (fs.existsSync(jenkinsScript) && fs.existsSync(jenkinsCfg)) {
+      const pyBin = await resolvePythonBin(repoRoot);
+      if (!pyBin) {
+        jenkinsNote = '（未检测到 python，跳过 Jenkins 自动触发）';
+      } else {
+        stepProgress(70, `${mrNote}，正在触发并等待 Jenkins 测试环境构建...`);
+        const jkRes = await runCmdAsync(pyBin, [jenkinsScript, '--env', 'test'], repoRoot, 660000);
+        const jkOut = `${jkRes.stdout || ''}\n${jkRes.stderr || ''}`.trim();
+        const buildMatch = jkOut.match(/build #(\d+)/i) || jkOut.match(/nextBuildNumber=(\d+)/i);
+        const buildNum = buildMatch ? `#${buildMatch[1]}` : '';
+        if (!jkRes.ok) {
+          throw new Error(`${mrNote}，但 Jenkins 构建失败${buildNum ? ` (${buildNum})` : ''}：${jkOut.slice(-300)}`);
+        }
+        jenkinsNote = `Jenkins k8s-test-erp-web ${buildNum} SUCCESS`.trim();
+      }
+    } else {
+      jenkinsNote = '未配置 .jenkins.local.json（已跳过 Jenkins 构建）';
+    }
+
+    // 4. 若关联 DevCollab 缺陷，自动回传日志并 submit_retest
+    const dcItems = getTaskDevcollabItems(task);
+    const defectItems = dcItems.filter((x) => x.kind === 'defect' || (!x.kind && task.devcollabKind === 'defect'));
+    const dcScript = path.join(repoRoot, 'ai', 'skills', 'hjerp-devcollab-fix', 'scripts', 'devcollab_mcp.py');
+    let dcNote = '';
+    if (defectItems.length > 0 && fs.existsSync(dcScript)) {
+      const pyBin = await resolvePythonBin(repoRoot);
+      if (pyBin) {
+        stepProgress(90, `${jenkinsNote}，正在回传 DevCollab 复测状态...`);
+        const filesRes = await runCmdAsync('git', ['diff', '--name-only', `origin/master...${branch}`], targetDir, 10000);
+        const files = filesRes.ok ? filesRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
+        const failedCodes = [];
+        for (const it of defectItems) {
+          const code = it.code || it.id;
+          if (!code) continue;
+          const dcArgs = [
+            dcScript, 'retest',
+            '--code', String(code),
+            '--summary', `${task.title || branch}（${mrNote}）`,
+            '--reason', `已修复并合入 test（${branch}，${jenkinsNote || mrNote}），请复测。`,
+            '--jenkins', jenkinsNote || mrNote,
+          ];
+          if (files.length > 0) dcArgs.push('--files', ...files.slice(0, 20));
+          const dcRes = await runCmdAsync(pyBin, dcArgs, repoRoot, 30000);
+          if (!dcRes.ok) failedCodes.push(code);
+        }
+        dcNote = failedCodes.length > 0
+          ? `；DevCollab 部分回传失败(${failedCodes.join(',')})`
+          : `；已回传 ${defectItems.length} 项 DevCollab 待复测`;
+      }
+    }
+
+    updateTaskStatus({
+      id: task.id,
+      status: 'done',
+      worktreePath: wtPath || task.worktreePath,
+      conversationId: '',
+      progressPercent: 100,
+      progressText: `发布完成：${mrNote} · ${jenkinsNote}${dcNote}`,
+      lastError: '',
+    });
+  } catch (err) {
+    updateTaskStatus({
+      id: task.id,
+      status: 'review',
+      worktreePath: wtPath || task.worktreePath,
+      conversationId: '',
+      progressPercent: 0,
+      progressText: '发布中断，请查看错误原因',
+      lastError: err?.message || String(err),
+    });
+  } finally {
+    ACTIVE_PUBLISH_TASKS.delete(task.id);
+  }
+}
+
+async function publishAndRetestTool(args = {}) {
   const state = loadState();
   const task = state.tasks.find(
     (t) => (args.id && t.id === args.id) || (args.branchName && t.branchName === args.branchName)
@@ -3260,6 +3554,15 @@ function publishAndRetestTool(args = {}) {
   if (!task) throw new Error('未找到对应任务');
   if (!String(task.branchName || '').trim()) {
     throw new Error('该任务未配置分支名，无法发布到 test');
+  }
+  if (ACTIVE_PUBLISH_TASKS.has(task.id)) {
+    return {
+      ok: true,
+      taskId: task.id,
+      branchName: task.branchName,
+      dispatchMode: 'direct_pipeline',
+      message: `${task.branchName} 正在后台执行合并与 Jenkins 构建，请稍候刷新查看进度。`,
+    };
   }
   const repoRoot = resolveRepoRoot(args.repoPath || task.repoPath);
   if (!repoRoot) throw new Error('未找到有效的 Git 仓库路径');
@@ -3275,16 +3578,32 @@ function publishAndRetestTool(args = {}) {
       message: `目录 ${checkDir} 存在 ${dirtyFiles.length} 个未提交改动，请先提交或清理后再发布到 test。`,
     };
   }
-  const prompt = buildPublishRetestPrompt(task, repoRoot, wtPath);
+
+  ACTIVE_PUBLISH_TASKS.add(task.id);
+  updateTaskStatus({
+    id: task.id,
+    status: 'running',
+    worktreePath: wtPath || task.worktreePath,
+    conversationId: `local-publish-${task.id}`,
+    progressPercent: 10,
+    progressText: `开始发布 ${task.branchName}（推送 → 合并 test → Jenkins 构建）...`,
+    lastError: '',
+  });
+
+  // 后台异步执行真实合并与构建流水线，不阻塞 MCP 响应
+  setImmediate(() => {
+    runDirectPublishPipeline(task, repoRoot, wtPath);
+  });
+
   return {
     ok: true,
     taskId: task.id,
     branchName: task.branchName,
     repoRoot,
     worktreePath: wtPath,
+    dispatchMode: 'direct_pipeline',
     devcollabItems: getTaskDevcollabItems(task),
-    prompt,
-    message: `已生成 ${task.branchName} 的「合并 test + Jenkins 构建 + DevCollab 复测」交付指令。`,
+    message: `已在后台启动 ${task.branchName} 发布流水线：推送分支 → 自动 MR 合入 test → Jenkins 测试环境构建。`,
   };
 }
 
@@ -3356,39 +3675,11 @@ async function dispatchTask(args) {
   const prompt = buildAutoTaskPrompt(task, repoRoot, wtPath, cfg);
 
   // Try creating a background Antigravity conversation directly via ConversationService
-  let conversationId = '';
-  let dispatchMode = 'prompt_only';
-  const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
-  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
-  const projectId = process.env.ANTIGRAVITY_PROJECT_ID;
-
-  if (lsAddr && csrf) {
-    try {
-      const payload = {
-        title: `[Auto] ${task.branchName} ${task.title}`.slice(0, 80),
-        tags: ['session-worktree-auto'],
-        prompt: [{ text: prompt }],
-      };
-      if (projectId) payload.projectId = projectId;
-
-      const resp = await fetch(`http://${lsAddr}/product.v1.ConversationService/CreateConversation`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Connect-Protocol-Version': '1',
-          'x-antigravity-csrf-token': csrf,
-        },
-        body: JSON.stringify(payload),
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        conversationId = data?.conversation?.id || '';
-        if (conversationId) dispatchMode = 'conversation_started';
-      }
-    } catch {
-      // Fallback to prompt_only
-    }
-  }
+  const { conversationId, dispatchMode } = await createBackgroundConversation(
+    `[Auto] ${task.branchName} ${task.title}`,
+    prompt,
+    ['session-worktree-auto']
+  );
 
   if (dispatchMode === 'conversation_started') {
     updateTaskStatus({
@@ -3477,6 +3768,7 @@ async function getDashboardState(args = {}) {
   });
 
   return {
+    pluginVersion: readLocalPluginVersion(),
     repoRoot,
     baseRef: baseRef || config.baseBranch,
     config,
@@ -3493,6 +3785,356 @@ async function getDashboardState(args = {}) {
     currentWorktreePath: args.currentWorktreePath ? normalizeDisplayPath(args.currentWorktreePath) : '',
     currentBranch: args.currentBranch || '',
   };
+}
+
+function readLocalPluginVersion() {
+  try {
+    const raw = fs.readFileSync(PLUGIN_MANIFEST_PATH, 'utf8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(raw);
+    return String(parsed?.version || '0.0.0').trim().replace(/^v/i, '') || '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
+
+function parseSemverTuple(raw) {
+  const m = String(raw || '').trim().replace(/^v/i, '').match(/(\d+)\.(\d+)\.(\d+)/);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+}
+
+function compareSemver(a, b) {
+  const pa = parseSemverTuple(a);
+  const pb = parseSemverTuple(b);
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] !== pb[i]) return pa[i] - pb[i];
+  }
+  return 0;
+}
+
+function fileSha256(filePath) {
+  try {
+    return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+  } catch {
+    return '';
+  }
+}
+
+function extractZipBuffer(buf, destDir) {
+  let eocd = -1;
+  const minOffset = Math.max(0, buf.length - 65557);
+  for (let i = buf.length - 22; i >= minOffset; i -= 1) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error('下载的压缩包格式无效（未找到 ZIP EOCD）');
+
+  const cdCount = buf.readUInt16LE(eocd + 10);
+  const cdOffset = buf.readUInt32LE(eocd + 16);
+  const resolvedDest = path.resolve(destDir);
+  let pos = cdOffset;
+
+  for (let i = 0; i < cdCount; i += 1) {
+    if (buf.readUInt32LE(pos) !== 0x02014b50) {
+      throw new Error(`ZIP Central Directory 损坏 (index=${i})`);
+    }
+    const method = buf.readUInt16LE(pos + 10);
+    const compSize = buf.readUInt32LE(pos + 20);
+    const nameLen = buf.readUInt16LE(pos + 28);
+    const extraLen = buf.readUInt16LE(pos + 30);
+    const commentLen = buf.readUInt16LE(pos + 32);
+    const localOffset = buf.readUInt32LE(pos + 42);
+    const entryName = buf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8').replace(/\\/g, '/');
+    pos += 46 + nameLen + extraLen + commentLen;
+
+    if (!entryName || entryName.endsWith('/')) continue;
+    const safePath = path.resolve(resolvedDest, entryName);
+    if (!safePath.startsWith(resolvedDest + path.sep)) {
+      throw new Error(`非法压缩包路径：${entryName}`);
+    }
+
+    const lNameLen = buf.readUInt16LE(localOffset + 26);
+    const lExtraLen = buf.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + lNameLen + lExtraLen;
+    const raw = buf.subarray(dataStart, dataStart + compSize);
+
+    let out;
+    if (method === 0) out = raw;
+    else if (method === 8) out = zlib.inflateRawSync(raw);
+    else throw new Error(`不支持的压缩方式 method=${method} (${entryName})`);
+
+    fs.mkdirSync(path.dirname(safePath), { recursive: true });
+    fs.writeFileSync(safePath, out);
+  }
+}
+
+async function fetchJsonWithTimeout(url, headers = {}, timeoutMs = 8000) {
+  const res = await fetch(url, {
+    headers: { 'User-Agent': 'session-worktree-updater', 'Cache-Control': 'no-cache', ...headers },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+async function fetchRemotePluginRelease() {
+  const fallbackDownloadUrl = `https://github.com/${UPDATE_REPO}/releases/latest/download/${UPDATE_ASSET_NAME}`;
+  const fallbackReleaseUrl = `https://github.com/${UPDATE_REPO}/releases`;
+  const errors = [];
+
+  try {
+    const release = await fetchJsonWithTimeout(
+      `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`,
+      { Accept: 'application/vnd.github+json' },
+      7000
+    );
+    const rawTag = String(release?.tag_name || '').trim();
+    const ver = rawTag.replace(/^v/i, '');
+    if (ver) {
+      const assets = Array.isArray(release?.assets) ? release.assets : [];
+      const asset = assets.find((a) => a?.name === UPDATE_ASSET_NAME)
+        || assets.find((a) => String(a?.name || '').endsWith('.zip'));
+      return {
+        remoteVersion: ver,
+        tagName: rawTag || `v${ver}`,
+        downloadUrl: asset?.browser_download_url || fallbackDownloadUrl,
+        releaseUrl: release?.html_url || fallbackReleaseUrl,
+        notes: String(release?.body || '').trim(),
+        publishedAt: release?.published_at || '',
+      };
+    }
+  } catch (err) {
+    errors.push(`GitHub API: ${err?.message || err}`);
+  }
+
+  const rawManifestUrls = [
+    `https://raw.githubusercontent.com/${UPDATE_REPO}/main/plugins/session-worktree/plugin.json?t=${Date.now()}`,
+    `https://ghfast.top/https://raw.githubusercontent.com/${UPDATE_REPO}/main/plugins/session-worktree/plugin.json?t=${Date.now()}`,
+  ];
+  for (const url of rawManifestUrls) {
+    try {
+      const manifest = await fetchJsonWithTimeout(url, {}, 7000);
+      const ver = String(manifest?.version || '').trim().replace(/^v/i, '');
+      if (ver) {
+        return {
+          remoteVersion: ver,
+          tagName: `v${ver}`,
+          downloadUrl: fallbackDownloadUrl,
+          releaseUrl: fallbackReleaseUrl,
+          notes: '',
+          publishedAt: '',
+        };
+      }
+    } catch (err) {
+      errors.push(`${url.includes('ghfast.top') ? '镜像' : 'Raw'}: ${err?.message || err}`);
+    }
+  }
+
+  throw new Error(`无法获取远端版本信息（${errors.join('；')}）`);
+}
+
+async function checkPluginUpdate(args = {}) {
+  const localVersion = readLocalPluginVersion();
+  const force = Boolean(args?.force);
+  const now = Date.now();
+
+  if (!force && pluginUpdateCache && now - pluginUpdateCache.at < UPDATE_CACHE_TTL_MS) {
+    const cached = pluginUpdateCache.data;
+    return {
+      ...cached,
+      localVersion,
+      hasUpdate: compareSemver(cached.remoteVersion, localVersion) > 0,
+      fromCache: true,
+    };
+  }
+
+  try {
+    const remote = await fetchRemotePluginRelease();
+    const hasUpdate = compareSemver(remote.remoteVersion, localVersion) > 0;
+    const out = {
+      ok: true,
+      localVersion,
+      remoteVersion: remote.remoteVersion,
+      tagName: remote.tagName,
+      hasUpdate,
+      releaseUrl: remote.releaseUrl,
+      downloadUrl: remote.downloadUrl,
+      notes: remote.notes,
+      publishedAt: remote.publishedAt,
+      checkedAt: new Date(now).toISOString(),
+      message: hasUpdate
+        ? `发现新版本 v${remote.remoteVersion}（当前 v${localVersion}）`
+        : `当前已是最新版本 v${localVersion}`,
+    };
+    pluginUpdateCache = { at: now, data: out };
+    return out;
+  } catch (err) {
+    return {
+      ok: false,
+      localVersion,
+      remoteVersion: '',
+      hasUpdate: false,
+      releaseUrl: `https://github.com/${UPDATE_REPO}/releases`,
+      downloadUrl: `https://github.com/${UPDATE_REPO}/releases/latest/download/${UPDATE_ASSET_NAME}`,
+      notes: '',
+      checkedAt: new Date(now).toISOString(),
+      error: err?.message || String(err),
+      message: err?.message || '检查更新失败',
+    };
+  }
+}
+
+async function downloadUpdateZip(downloadUrl) {
+  const fallbackDirect = `https://github.com/${UPDATE_REPO}/releases/latest/download/${UPDATE_ASSET_NAME}`;
+  const candidates = [];
+  const pushUnique = (u) => {
+    if (u && !candidates.includes(u)) candidates.push(u);
+  };
+  pushUnique(downloadUrl);
+  pushUnique(fallbackDirect);
+  if (downloadUrl && !downloadUrl.startsWith('https://ghfast.top/')) {
+    pushUnique(`https://ghfast.top/${downloadUrl}`);
+  }
+  pushUnique(`https://ghfast.top/${fallbackDirect}`);
+
+  const errors = [];
+  for (const url of candidates) {
+    try {
+      const resp = await fetch(url, {
+        headers: { 'User-Agent': 'session-worktree-updater' },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(35000),
+      });
+      if (!resp.ok) {
+        errors.push(`${url.includes('ghfast.top') ? '镜像' : '直连'} HTTP ${resp.status}`);
+        continue;
+      }
+      const buf = Buffer.from(await resp.arrayBuffer());
+      if (buf.length < 22) {
+        errors.push(`${url.includes('ghfast.top') ? '镜像' : '直连'} 返回内容过短`);
+        continue;
+      }
+      return { buf, usedUrl: url };
+    } catch (err) {
+      errors.push(`${url.includes('ghfast.top') ? '镜像' : '直连'} ${err?.message || err}`);
+    }
+  }
+  throw new Error(`下载更新包失败（${errors.join('；')}）`);
+}
+
+function runInstallScriptAsync(scriptPath, targetConfigDir) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      process.execPath,
+      [scriptPath, '--non-interactive', `--target-config=${targetConfigDir}`],
+      { timeout: 60000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err) {
+          const detail = String(stderr || stdout || err.message || err).trim();
+          reject(new Error(`安装脚本执行失败：${detail.slice(-400)}`));
+        } else {
+          resolve(String(stdout || '').trim());
+        }
+      }
+    );
+  });
+}
+
+async function applyPluginUpdate(args = {}) {
+  if (pluginUpdatingLock) {
+    throw new Error('正在执行更新，请稍候完成后再试');
+  }
+  pluginUpdatingLock = true;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'session-worktree-update-'));
+  try {
+    const force = Boolean(args?.force);
+    const previousVersion = readLocalPluginVersion();
+    const check = await checkPluginUpdate({ force: true });
+
+    if (!force && check.ok && !check.hasUpdate) {
+      return {
+        ok: true,
+        updated: false,
+        upToDate: true,
+        previousVersion,
+        version: previousVersion,
+        remoteVersion: check.remoteVersion,
+        needsRestart: false,
+        releaseUrl: check.releaseUrl,
+        notes: check.notes || '',
+        message: `当前已是最新版本 v${previousVersion}，无需更新。`,
+      };
+    }
+
+    const downloadUrl = check.downloadUrl
+      || `https://github.com/${UPDATE_REPO}/releases/latest/download/${UPDATE_ASSET_NAME}`;
+
+    const beforeServerHash = fileSha256(__filename);
+    const beforeUiHash = fileSha256(UI_HTML_PATH);
+
+    const { buf, usedUrl } = await downloadUpdateZip(downloadUrl);
+    extractZipBuffer(buf, tmpDir);
+
+    const candidateScripts = [
+      path.join(tmpDir, 'session-worktree-plugin', 'install.mjs'),
+      path.join(tmpDir, 'install.mjs'),
+    ];
+    let installScript = candidateScripts.find((p) => fs.existsSync(p)) || '';
+    if (!installScript) {
+      const entries = fs.readdirSync(tmpDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          const nested = path.join(tmpDir, entry.name, 'install.mjs');
+          if (fs.existsSync(nested)) {
+            installScript = nested;
+            break;
+          }
+        }
+      }
+    }
+    if (!installScript) {
+      throw new Error('更新包结构异常：未找到 install.mjs');
+    }
+
+    await runInstallScriptAsync(installScript, CONFIG_ROOT_DIR);
+
+    const newVersion = readLocalPluginVersion();
+    const afterServerHash = fileSha256(__filename);
+    const afterUiHash = fileSha256(UI_HTML_PATH);
+    const needsRestart = Boolean(beforeServerHash && afterServerHash && beforeServerHash !== afterServerHash);
+    const uiChanged = Boolean(beforeUiHash && afterUiHash && beforeUiHash !== afterUiHash);
+
+    pluginUpdateCache = null;
+
+    const restartTip = needsRestart
+      ? '后端服务已更新，请在 Antigravity 的 Plugins > Installed > MCP Servers 中重启 session-worktree_worktree（或重开会话）生效。'
+      : uiChanged
+        ? '界面文件已更新，关闭并重新打开面板即可加载新版界面。'
+        : '所有文件均已与最新版本同步。';
+
+    return {
+      ok: true,
+      updated: true,
+      upToDate: false,
+      previousVersion,
+      version: newVersion,
+      remoteVersion: check.remoteVersion || newVersion,
+      needsRestart,
+      uiChanged,
+      usedMirror: usedUrl.includes('ghfast.top'),
+      releaseUrl: check.releaseUrl || `https://github.com/${UPDATE_REPO}/releases`,
+      notes: check.notes || '',
+      message: `已更新至 v${newVersion}！${restartTip}`,
+    };
+  } finally {
+    pluginUpdatingLock = false;
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  }
 }
 
 // ============================================================================
@@ -3751,6 +4393,28 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: 'check_plugin_update',
+    title: '检查插件新版本',
+    description: '检查 wanqiswy/session-worktree-plugin 远端最新 Release 版本，对比本地版本号（支持国内镜像兜底）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        force: { type: 'boolean', description: '是否忽略缓存强制向远端检测（默认 false）' },
+      },
+    },
+  },
+  {
+    name: 'apply_plugin_update',
+    title: '一键下载并安装插件更新',
+    description: '自动下载最新 Release 压缩包（含国内镜像兜底），无损保留本地 config.json 与 data/state.json 并完成插件覆盖更新。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        force: { type: 'boolean', description: '即使版本号一致也强制重新下载安装（默认 false）' },
+      },
+    },
+  },
 ];
 
 async function handleToolCall(name, args = {}) {
@@ -3941,9 +4605,23 @@ async function handleToolCall(name, args = {}) {
       };
     }
     case 'publish_and_retest': {
-      const res = publishAndRetestTool(args);
+      const res = await publishAndRetestTool(args);
       return {
         content: [{ type: 'text', text: res.message }],
+        structuredContent: res,
+      };
+    }
+    case 'check_plugin_update': {
+      const res = await checkPluginUpdate(args);
+      return {
+        content: [{ type: 'text', text: res.message || '' }],
+        structuredContent: res,
+      };
+    }
+    case 'apply_plugin_update': {
+      const res = await applyPluginUpdate(args);
+      return {
+        content: [{ type: 'text', text: res.message || '' }],
         structuredContent: res,
       };
     }
@@ -3995,7 +4673,7 @@ async function handleRpc(msg) {
         },
         serverInfo: {
           name: 'session-worktree-mcp',
-          version: '2.0.0',
+          version: readLocalPluginVersion(),
         },
       });
       return;

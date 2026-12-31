@@ -1,6 +1,13 @@
-# AI 需求自动巡检台（Antigravity 自动化插件安装包 v2.3.1）
+# AI 需求自动巡检台（Antigravity 自动化插件安装包 v2.3.2）
 
-本安装包整合了 **「AI 需求自动巡检台」主插件（`session-worktree` v2.3.1）** 与 **定时巡检任务（`session-worktree-auto-runner` Sidecar）**，零第三方 npm 依赖，支持在线一行命令更新或离线解压无损覆盖升级。
+本安装包整合了 **「AI 需求自动巡检台」主插件（`session-worktree` v2.3.2）** 与 **定时巡检任务（`session-worktree-auto-runner` Sidecar）**，零第三方 npm 依赖，支持**面板内一键在线更新**、命令行更新或离线解压无损覆盖升级。
+
+## v2.3.2 更新说明（在 v2.3.1 基础上新增）
+- **面板顶栏内置一键检查与在线更新**：
+  - 顶栏新增当前版本号展示与常驻「检查更新」按钮，面板打开时静默检测远端新版本，有新版自动高亮为 `🆕 更新 vX.Y.Z`。
+  - 新增 MCP 工具 `check_plugin_update` / `apply_plugin_update`，点击弹窗「立即更新」即可从 GitHub Release 自动拉取最新包（直连失败自动切国内镜像 `ghfast.top` 兜底），调用 `install.mjs --non-interactive` 无损保留 `config.json` 与 `data/state.json`，从此无需再切终端手动执行更新命令。
+  - 更新完成后自动比对服务端是否变动，在顶栏给出清晰重载提示，且支持随时一键「强制重新安装」。
+- **直连发布流水线**：`publish_and_retest` 升级支持工作台后台直连执行 `git push → glab mr / 合并 test → Jenkins 构建轮询` 与实时进度上报。
 
 ## v2.3.1 更新说明（在 v2.3.0 基础上新增）
 - **DevCollab 任务编号自动推导分支名**：同步 DevCollab 待办（如 `P1009-59-T3`、`P1009-61-T3`）未命中表格已有分支时，自动去掉末尾 `-T<数字>` 按 `<branchPrefix><需求编号>` 生成分支名（如 `dev-yourname-P1009-59`），无需手工逐条点编辑填分支。
